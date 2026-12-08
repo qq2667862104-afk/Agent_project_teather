@@ -1,0 +1,22 @@
+# Python & 虚拟环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 敏感密钥配置（严禁提交到 GitHub！）
+.env
+data/runtime_config.json
+
+# 本地运行数据、错题数据库、上传照片与日志
+data/math_tutor.db
+data/math_tutor.db-*
+data/uploads/
+data/server.log
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
