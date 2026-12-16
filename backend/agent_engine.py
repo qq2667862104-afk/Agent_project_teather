@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import mimetypes
+import random
 import re
 from datetime import datetime
 from pathlib import Path
@@ -56,20 +57,28 @@ _BLUEPRINT_SYS_PREFIX = (
     "该蓝图仅供后端状态机内部调度，严禁面向学生展示。\n"
     "设计要求：\n"
     "1. 将解题拆分为 2~4 个清晰递进的思考步骤（简单题 2 步，中档 3 步，压轴 3~4 步），保证学生 5 分钟内走完；\n"
-    "2. 每一步必须提供 3 级梯度提示：hints[0]=方向提示（绝不剧透公式/数字）、hints[1]=涉及定理/模型、hints[2]=关键第一步（仍留最后计算给学生）；\n"
-    "3. key_point 精准写明本步验收所需的最小关键思路或等式，供独立裁判节点判定；\n"
-    "4. summary_card 严格控制在 120~150 字以内，条理清晰：母题模型/口诀 + 核心易错点 + 关联知识点；\n"
-    "5. 纯代数方程/不等式/求值题必须提供 sympy_check 供后端 SymPy 验算，杜绝算术幻觉。\n\n"
+    "2. 【聚焦学生卡壳点】：如果学生明确说明卡在某一小问（例如“第(3)问没思路”“第2问不会”），请把前面已会小问的简明结论放进 prereq_recap 供 3 秒核对，并将全部 2~4 个 steps 聚焦在学生卡壳的那一小问上，不要强迫重算前面小问！\n"
+    "3. 每一步必须提供 3 级梯度提示：hints[0]=方向提示（绝不剧透公式/数字）、hints[1]=涉及定理/模型、hints[2]=关键第一步（仍留最后计算给学生）；\n"
+    "4. 【低阻力点选思维卡片】：每一步必须提供 3~4 个 options（1 个正确关键思路/结论 + 2~3 个初中生最易踩坑的典型干扰项，每项 <=32 字，公式用 $...$），学生草稿算完可直接点选，零公式输入阻力；\n"
+    "5. key_point 精准写明本步验收所需的最小关键思路或等式，供独立裁判节点判定；\n"
+    "6. summary_card 严格控制在 120~150 字以内，条理清晰：母题模型/口诀 + 核心易错点 + 关联知识点；\n"
+    "7. 纯代数方程/不等式/求值题必须提供 sympy_check 供后端 SymPy 验算，杜绝算术幻觉。\n\n"
     + knowledge_catalog_snippet()
     + "\n\n严格输出 JSON 结构：\n"
     "{\n"
+    '  "prereq_recap": "若学生跳过前置小问直攻后面某问，用1句话写出前置小问已知结论供核对；否则为空串",\n'
     '  "final_answer": "简洁精准的最终答案（$...$ LaTeX）",\n'
     '  "steps": [\n'
     "    {\n"
     '      "goal": "本步核心目标（15字内）",\n'
     '      "question": "给学生的本步启发问题（只推进1个思考点，绝不泄露答案，公式用$...$）",\n'
     '      "hints": ["1级方向提示", "2级定理/模型提示", "3级关键第一步提示"],\n'
-    '      "key_point": "本步过关的关键思路或式子（仅裁判可见）"\n'
+    '      "key_point": "本步过关的关键思路或式子（仅裁判可见）",\n'
+    '      "options": [\n'
+    '        {"label": "本步正确的思路或式子（$...$，简明）", "is_correct": true, "error_reason": ""},\n'
+    '        {"label": "典型错解干扰项1（$...$）", "is_correct": false, "error_reason": "标准错因标签"},\n'
+    '        {"label": "典型错解干扰项2（$...$）", "is_correct": false, "error_reason": "标准错因标签"}\n'
+    "      ]\n"
     "    }\n"
     "  ],\n"
     '  "sympy_check": null 或 {"type":"equation","equation":"...","var":"x","roots":["..."]} 或 {"type":"inequality","expr":"...","var":"m","op":">","bound":"2"} 或 {"type":"expression","lhs":"...","rhs":"..."},\n'
@@ -84,7 +93,7 @@ _BLUEPRINT_SYS_PREFIX = (
 _JUDGE_SYS_PREFIX = (
     "你是初中数学【独立裁判节点】。你只负责严格判定学生在【当前这一步】是否答出了关键思路，输出结构化 JSON，不要给长篇讲解。\n"
     "判定规则：\n"
-    "1. 数学等价即判 passed=true（忽略空格/书写形式差异，如 m!=1 与 m≠1、1/2 与 0.5 均等价）；\n"
+    "1. 数学等价即判 passed=true：完全宽容语音口述大白话、手写草稿识图文本与简写形式（例如“a等于1 b等于负2”“x平方减2x减3”“二分之三”“m!=1”与标准公式均等价）；\n"
     "2. 如果学生漏掉关键条件、符号算错、胡乱猜、说“不会/不知道”、或索要答案，必须判 passed=false；\n"
     "3. 若 passed=false，给出本步最贴切的错因（只能从："
     + "、".join(ERROR_REASON_NAMES)
@@ -206,6 +215,13 @@ def sanitize_session_for_client(session: Dict[str, Any]) -> Dict[str, Any]:
     public = {k: v for k, v in session.items() if k != "blueprint"}
     public["total_steps"] = len(steps)
     public["current_step_goal"] = steps[cur]["goal"] if 0 <= cur < len(steps) else ""
+    # 只下发当前步骤的点选思维卡片（彻底剥离 is_correct 与 error_reason，物理防扒包泄题！）
+    raw_opts = steps[cur].get("options", []) if 0 <= cur < len(steps) else []
+    public["current_step_options"] = [
+        {"id": str(o.get("id") or ""), "label": str(o.get("label") or "")}
+        for o in raw_opts
+        if isinstance(o, dict) and o.get("label")
+    ]
     public["all_steps_passed"] = len(steps) > 0 and cur >= len(steps)
     public["sympy_verification"] = bp.get("sympy_verification") or {}
     public["elapsed_seconds"] = elapsed_sec
@@ -297,8 +313,41 @@ def create_text_session(
 # =========================================================
 
 
-def _build_hidden_blueprint(session: Dict[str, Any], problem_text: str, has_diagram: bool, difficulty: int) -> Tuple[str, Dict[str, Any]]:
-    """根据 has_diagram 与 difficulty 选择最优路由，生成隐藏解题蓝图。"""
+def _normalize_step_options(raw_options: Any) -> List[Dict[str, Any]]:
+    """规范化并随机打乱本步的点选思维卡片（避免正确答案永远排在 A）。"""
+    if not isinstance(raw_options, list):
+        return []
+    cleaned: List[Dict[str, Any]] = []
+    for o in raw_options[:4]:
+        if not isinstance(o, dict):
+            continue
+        label = str(o.get("label") or "").strip()
+        if not label:
+            continue
+        cleaned.append(
+            {
+                "label": label,
+                "is_correct": bool(o.get("is_correct", False)),
+                "error_reason": normalize_error_reason(str(o.get("error_reason") or "")) if not o.get("is_correct") and o.get("error_reason") else "",
+            }
+        )
+    if len(cleaned) < 2 or not any(o["is_correct"] for o in cleaned):
+        return []
+    random.shuffle(cleaned)
+    letters = ("A", "B", "C", "D")
+    for idx, opt in enumerate(cleaned):
+        opt["id"] = letters[idx]
+    return cleaned
+
+
+def _build_hidden_blueprint(
+    session: Dict[str, Any],
+    problem_text: str,
+    has_diagram: bool,
+    difficulty: int,
+    student_stuck_note: str = "",
+) -> Tuple[str, Dict[str, Any]]:
+    """根据 has_diagram、difficulty 与学生卡壳起点选择最优路由，生成隐藏解题蓝图。"""
     if config.is_demo_mode:
         key = detect_demo_problem(problem_text)
         bp = copy.deepcopy(DEMO_BLUEPRINTS[key])
@@ -306,6 +355,13 @@ def _build_hidden_blueprint(session: Dict[str, Any], problem_text: str, has_diag
         return "demo", bp
 
     image_payload = _load_image_from_url(session.get("image_url", "")) if has_diagram else None
+    stuck_clause = (
+        f"\n【学生自述卡壳点】：{student_stuck_note.strip()}\n"
+        "请务必尊重学生起点：若他明确表示卡在后面的某一小问（如第(2)问或第(3)问），"
+        "请将前面小问的简明结论写入 prereq_recap，并把所有 steps 聚焦在学生卡壳的那一小问上！"
+        if student_stuck_note.strip()
+        else ""
+    )
 
     if has_diagram and image_payload is not None:
         # 红线：带图题必须「原图 + 确认后的精准题干」联合送入原生多模态旗舰 BLUEPRINT_MODEL
@@ -314,7 +370,8 @@ def _build_hidden_blueprint(session: Dict[str, Any], problem_text: str, has_diag
         max_tokens = BLUEPRINT_HARD_MAX_TOKENS if difficulty >= 3 else config.slot("blueprint").max_tokens
         user_msg = (
             f"【已由学生核对的精准题干】\n{problem_text}\n\n"
-            f"难度评级：{difficulty}/3。请结合上方原图中的几何拓扑位置关系与题干文字深度推演，生成隐藏解题蓝图 JSON。"
+            f"难度评级：{difficulty}/3。{stuck_clause}\n"
+            "请结合上方原图中的几何拓扑位置关系与题干文字深度推演，生成含每步点选思维卡片(options)的隐藏解题蓝图 JSON。"
         )
         bp = llm_client.chat_json(
             slot=slot,
@@ -329,7 +386,7 @@ def _build_hidden_blueprint(session: Dict[str, Any], problem_text: str, has_diag
         if difficulty <= 1:
             route = "algebra_fast_sympy"
             slot = "tutor"
-            max_tokens = min(3000, max(1800, config.slot("tutor").max_tokens))
+            max_tokens = min(3200, max(2000, config.slot("tutor").max_tokens))
         else:
             route = "algebra_deep_sympy"
             slot = "blueprint"
@@ -337,7 +394,8 @@ def _build_hidden_blueprint(session: Dict[str, Any], problem_text: str, has_diag
 
         user_msg = (
             f"【已由学生核对的无图代数题】\n{problem_text}\n\n"
-            f"难度评级：{difficulty}/3。请纯文本严谨推导，务必附带 sympy_check 以便后端 SymPy 验算，生成隐藏解题蓝图 JSON。"
+            f"难度评级：{difficulty}/3。{stuck_clause}\n"
+            "请纯文本严谨推导，务必附带 sympy_check 与每步点选思维卡片(options)，生成隐藏解题蓝图 JSON。"
         )
         bp = llm_client.chat_json(
             slot=slot,
@@ -362,6 +420,7 @@ def _build_hidden_blueprint(session: Dict[str, Any], problem_text: str, has_diag
                 "question": str(st.get("question") or "请先分析题目里的关键条件，写出这一步的思路。").strip(),
                 "hints": hints[:3],
                 "key_point": str(st.get("key_point") or st.get("goal") or "").strip(),
+                "options": _normalize_step_options(st.get("options")),
             }
         )
     if not clean_steps:
@@ -426,10 +485,16 @@ def confirm_problem_and_start_tutor(
     use_diff = session["difficulty"] if difficulty is None else max(1, min(3, int(difficulty)))
 
     with usage_context(student_id=session["student_id"], session_id=session_id):
-        route, blueprint = _build_hidden_blueprint(session, text, use_diagram, use_diff)
+        route, blueprint = _build_hidden_blueprint(session, text, use_diagram, use_diff, student_stuck_note)
 
     step0 = blueprint["steps"][0]
-    prefix = f"看到你提到「{student_stuck_note.strip()}」，没关系，咱们拆成 {len(blueprint['steps'])} 小步，一步步来！\n\n" if student_stuck_note.strip() else f"好题！咱们把这道题拆成 {len(blueprint['steps'])} 小步，5 分钟内彻底吃透。\n\n"
+    recap = str(blueprint.get("prereq_recap") or "").strip()
+    if student_stuck_note.strip():
+        prefix = f"看到你提到「{student_stuck_note.strip()}」，咱们直接聚焦这个卡壳点，拆成 {len(blueprint['steps'])} 小步来攻克！\n\n"
+    else:
+        prefix = f"好题！咱们把这道题拆成 {len(blueprint['steps'])} 小步，5 分钟内彻底吃透。\n\n"
+    if recap:
+        prefix += f"📌 **前置结论速核**：{recap}\n\n"
     opening = f"{prefix}**【第 1/{len(blueprint['steps'])} 步 · {step0['goal']}】**\n{step0['question']}"
 
     updated = db.update_session(
@@ -607,8 +672,14 @@ def _render_isolated_dialogue(
     )
 
 
-def send_tutor_reply(session_id: str, user_message: str = "", request_hint: bool = False) -> Dict[str, Any]:
-    """阶段 2 单轮交互：防泄题守卫 -> 独立裁判节点 -> 确定性状态流转 -> 隔离对话生成。"""
+def send_tutor_reply(
+    session_id: str,
+    user_message: str = "",
+    request_hint: bool = False,
+    selected_option_id: str = "",
+    image_url: str = "",
+) -> Dict[str, Any]:
+    """阶段 2 单轮交互：支持点选思维卡片 / 文字语音口述 / 拍草稿纸 -> 防泄题守卫 -> 独立裁判 -> 隔离对话。"""
     session = db.get_session(session_id)
     if not session:
         raise ValueError("学习会话不存在")
@@ -621,21 +692,43 @@ def send_tutor_reply(session_id: str, user_message: str = "", request_hint: bool
     if cur >= len(steps):
         return {"session": sanitize_session_for_client(session), "judge": {"passed": True}, "all_steps_passed": True}
 
-    actual_msg = user_message.strip() or ("老师，我卡住了，能给一点提示吗？" if request_hint else "")
-    if not actual_msg:
-        raise ValueError("请输入你的思考，或点击「给提示」")
-
     cur_step = steps[cur]
+    chosen_opt: Optional[Dict[str, Any]] = None
+    if selected_option_id:
+        for o in cur_step.get("options") or []:
+            if str(o.get("id", "")).upper() == selected_option_id.strip().upper():
+                chosen_opt = o
+                break
+        if not chosen_opt:
+            raise ValueError("所选思维卡片无效，请重新选择或直接输入思考")
+        actual_msg = f"【选择 {chosen_opt['id']}】{chosen_opt['label']}"
+    else:
+        actual_msg = user_message.strip() or ("老师，我卡住了，能给一点提示吗？" if request_hint else "")
+    if not actual_msg:
+        raise ValueError("请点选上方思维卡片、说话/输入你的思考，或点击「给提示」")
+
     hint_level = int(session.get("hint_level") or 0)
     attempts = int(session.get("step_attempts") or 0)
-    begging = _is_begging_for_answer(actual_msg)
+    begging = (not chosen_opt) and _is_begging_for_answer(actual_msg)
     leak_blocked = int(session.get("leak_blocked_count") or 0) + (1 if begging else 0)
 
     messages = list(session.get("messages") or [])
-    messages.append({"role": "user", "content": actual_msg, "step": cur})
+    user_entry: Dict[str, Any] = {"role": "user", "content": actual_msg, "step": cur}
+    if image_url:
+        user_entry["image_url"] = image_url
+    messages.append(user_entry)
 
     with usage_context(student_id=session["student_id"], session_id=session_id):
-        judge = _judge_step(session["problem_text"], cur_step, actual_msg, hint_level, request_hint)
+        if chosen_opt is not None:
+            is_right = bool(chosen_opt.get("is_correct", False))
+            judge = {
+                "passed": is_right,
+                "error_reason": "" if is_right else (chosen_opt.get("error_reason") or "概念混淆"),
+                "hint_level": hint_level if is_right else min(3, hint_level + 1),
+                "diagnosis": "思路卡片选择完全正确！" if is_right else f"选到了典型易错陷阱（{chosen_opt.get('error_reason') or '思路偏差'}），再核对一下关键条件。",
+            }
+        else:
+            judge = _judge_step(session["problem_text"], cur_step, actual_msg, hint_level, request_hint)
 
         passed = bool(judge["passed"])
         new_attempts = attempts + 1
@@ -706,6 +799,38 @@ def send_tutor_reply(session_id: str, user_message: str = "", request_hint: bool
         },
         "all_steps_passed": next_step_idx >= len(steps),
     }
+
+
+def send_tutor_photo(
+    session_id: str,
+    image_bytes: bytes,
+    mime_type: str,
+    image_url: str,
+) -> Dict[str, Any]:
+    """阶段 2 拍草稿纸提交本步推导 -> PRE_CHECK_MODEL 识手写草稿 -> 进入标准裁判与引导。"""
+    session = db.get_session(session_id)
+    if not session:
+        raise ValueError("学习会话不存在")
+    if session["stage"] != "HEURISTIC_TUTOR":
+        raise ValueError("当前不在分步启发阶段")
+    bp = session.get("blueprint") or {}
+    steps = bp.get("steps") or []
+    cur = int(session.get("current_step") or 0)
+    cur_goal = steps[cur]["goal"] if 0 <= cur < len(steps) else ""
+
+    if config.is_demo_mode:
+        recognized = str(steps[cur].get("key_point") or "已识别演示草稿") if 0 <= cur < len(steps) else "已识别草稿"
+    else:
+        with usage_context(student_id=session["student_id"], session_id=session_id):
+            recognized = llm_client.read_scratch_image(image_bytes, mime_type, step_goal=cur_goal)
+
+    result = send_tutor_reply(
+        session_id,
+        user_message=f"📷【草稿纸识别】{recognized}",
+        image_url=image_url,
+    )
+    result["recognized_text"] = recognized
+    return result
 
 
 # =========================================================

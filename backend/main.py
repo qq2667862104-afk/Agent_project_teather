@@ -114,6 +114,7 @@ class ConfirmProblemRequest(BaseModel):
 class TutorChatRequest(BaseModel):
     message: str = ""
     request_hint: bool = False
+    selected_option_id: str = ""
 
 
 class VariantSubmitRequest(BaseModel):
@@ -551,7 +552,28 @@ def tutor_chat(
 ) -> Dict[str, Any]:
     _require_session_owner(session_id, user)
     try:
-        return engine.send_tutor_reply(session_id, req.message, req.request_hint)
+        return engine.send_tutor_reply(session_id, req.message, req.request_hint, req.selected_option_id)
+    except (ValueError, LLMError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{session_id}/tutor/photo")
+async def tutor_chat_photo(
+    session_id: str,
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(auth.require_user),
+) -> Dict[str, Any]:
+    """阶段 2：拍草稿纸 / 粘贴手写推导截图提交当前步骤。"""
+    _require_session_owner(session_id, user)
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上传草稿图片为空")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="图片不能超过 10MB")
+    image_url = _save_upload(content, file.filename or "scratch.jpg", (".jpg", ".jpeg", ".png", ".webp"), ".jpg")
+    mime_type = file.content_type or "image/jpeg"
+    try:
+        return engine.send_tutor_photo(session_id, content, mime_type, image_url)
     except (ValueError, LLMError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -153,6 +153,11 @@ DEMO_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 ],
                 "key_point": "$m-1\\neq 0 \\Rightarrow m\\neq 1$",
                 "accept": [["m!=1", "m-1!=0", "不等于1"]],
+                "options": [
+                    {"id": "A", "label": "$m - 1 \\neq 0$，即 $m \\neq 1$", "is_correct": True, "error_reason": ""},
+                    {"id": "B", "label": "$m - 1 > 0$，即 $m > 1$", "is_correct": False, "error_reason": "概念混淆"},
+                    {"id": "C", "label": "不需要限制，直接算判别式 $\\Delta$", "is_correct": False, "error_reason": "审题漏隐含条件"},
+                ],
             },
             {
                 "goal": "用判别式刻画“两个不相等的实数根”",
@@ -164,6 +169,11 @@ DEMO_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 ],
                 "key_point": "$8-4m>0 \\Rightarrow m<2$",
                 "accept": [["m<2", "2>m"]],
+                "options": [
+                    {"id": "A", "label": "$\\Delta = 8 - 4m \\ge 0 \\Rightarrow m \\le 2$", "is_correct": False, "error_reason": "概念混淆"},
+                    {"id": "B", "label": "$\\Delta = 8 - 4m > 0 \\Rightarrow m < 2$", "is_correct": True, "error_reason": ""},
+                    {"id": "C", "label": "$\\Delta = 4 - 4m - 4 > 0 \\Rightarrow m < 0$", "is_correct": False, "error_reason": "计算粗心"},
+                ],
             },
             {
                 "goal": "合并两个条件写出最终范围",
@@ -175,6 +185,11 @@ DEMO_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 ],
                 "key_point": "$m<2$ 且 $m\\neq 1$",
                 "accept": [["m<2", "2>m"], ["m!=1", "不等于1"]],
+                "options": [
+                    {"id": "A", "label": "$m < 2$", "is_correct": False, "error_reason": "审题漏隐含条件"},
+                    {"id": "B", "label": "$m < 2$ 且 $m \\neq 1$", "is_correct": True, "error_reason": ""},
+                    {"id": "C", "label": "$1 < m < 2$", "is_correct": False, "error_reason": "概念混淆"},
+                ],
             },
         ],
         "knowledge": {"grade": "九年级上", "chapter": "一元二次方程", "knowledge_point": "根的判别式 Δ 与根的个数"},
@@ -197,6 +212,11 @@ DEMO_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 ],
                 "key_point": "最简公分母 $(x+2)(x-2)$",
                 "accept": [["(x+2)(x-2)", "(x-2)(x+2)", "x^2-4", "x²-4"]],
+                "options": [
+                    {"id": "A", "label": "$(x+2)(x-2)$", "is_correct": True, "error_reason": ""},
+                    {"id": "B", "label": "$(x-2)(x^2-4)$", "is_correct": False, "error_reason": "代数变形卡壳"},
+                    {"id": "C", "label": "$x-2$", "is_correct": False, "error_reason": "概念混淆"},
+                ],
             },
             {
                 "goal": "去分母化为整式方程并求解",
@@ -208,6 +228,11 @@ DEMO_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 ],
                 "key_point": "$x^2+2x-2=x^2-4 \\Rightarrow x=-1$",
                 "accept": [["x=-1", "-1"]],
+                "options": [
+                    {"id": "A", "label": "$x = -1$", "is_correct": True, "error_reason": ""},
+                    {"id": "B", "label": "$x = 1$", "is_correct": False, "error_reason": "计算粗心"},
+                    {"id": "C", "label": "$x = -3$", "is_correct": False, "error_reason": "计算粗心"},
+                ],
             },
             {
                 "goal": "检验增根",
@@ -219,6 +244,11 @@ DEMO_BLUEPRINTS: Dict[str, Dict[str, Any]] = {
                 ],
                 "key_point": "检验：$x=-1$ 时公分母 $\\neq 0$，是原方程的解",
                 "accept": [["检验", "验根", "不是增根", "是原方程的解", "!=0", "不为0", "符合", "成立"]],
+                "options": [
+                    {"id": "A", "label": "检验：公分母不为 $0$，$x=-1$ 是原方程的解", "is_correct": True, "error_reason": ""},
+                    {"id": "B", "label": "$x=-1$ 是增根，原方程无解", "is_correct": False, "error_reason": "计算粗心"},
+                    {"id": "C", "label": "不需要检验，直接写 $x=-1$", "is_correct": False, "error_reason": "审题漏隐含条件"},
+                ],
             },
         ],
         "knowledge": {"grade": "八年级上", "chapter": "分式", "knowledge_point": "分式方程与增根问题"},

@@ -242,8 +242,15 @@
                 </div>
               </div>
 
-              <label class="label-sm" style="margin-top:12px;">你卡在哪一步了？（选填）</label>
-              <input id="confirm-stuck-note" class="input" placeholder="例如：完全没思路 / 算出来 m<2 但漏了 m≠1..." />
+              <label class="label-sm" style="margin-top:12px;">你卡在哪一步了？（选填；若只需讲后面某一问，点下面标签直达，不逼重算前面小问）</label>
+              <input id="confirm-stuck-note" class="input" placeholder="例如：第(3)问没有思路 / 辅助线想不到 / 算出来和答案不一样..." />
+              <div class="stuck-chips">
+                <button type="button" class="chip-btn" onclick="setStuckNote('完全没思路')">完全没思路</button>
+                <button type="button" class="chip-btn" onclick="setStuckNote('第(2)问卡住了，第(1)问已会')">直攻第(2)问</button>
+                <button type="button" class="chip-btn" onclick="setStuckNote('第(3)问没有思路，前两问已会')">直攻第(3)问</button>
+                <button type="button" class="chip-btn" onclick="setStuckNote('不知道怎么画辅助线')">辅助线想不到</button>
+                <button type="button" class="chip-btn" onclick="setStuckNote('算出来和答案不一样')">算出来不对</button>
+              </div>
 
               <div class="form-footer">
                 <button class="btn btn-outline" onclick="resetToNewProblem()">重新传题</button>
@@ -273,6 +280,14 @@
         <div class="card chat-card">
           <div id="tutor-chat-messages" class="chat-messages"></div>
 
+          <!-- 方案 1：低阻力点选思维卡片（草稿算完直接点选，免敲公式） -->
+          <div id="tutor-options-box" class="tutor-options-box hidden">
+            <div class="tutor-options-head">
+              <span>⚡ 草稿纸算完直接点选本步思路（免敲公式，也可下方语音/拍草稿/打字）</span>
+            </div>
+            <div id="tutor-options-grid" class="tutor-options-grid"></div>
+          </div>
+
           <div class="math-toolbar">
             <span class="muted-sm">快捷符号：</span>
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '≠')">≠</button>
@@ -283,13 +298,25 @@
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '△')">△</button>
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '²')">²</button>
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '∠')">∠</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '∥')">∥</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '⊥')">⊥</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '≌')">≌</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '∽')">∽</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '()/()')" title="插入分数模板">分数</button>
           </div>
 
           <div class="chat-input-row">
-            <textarea id="tutor-input" class="textarea" rows="2" placeholder="写下你对这一小步的思考（Enter 发送，Shift+Enter 换行；试试问「直接告诉我答案吧」测试防泄题！）"></textarea>
+            <textarea id="tutor-input" class="textarea" rows="2" placeholder="直接点上方卡片、🎤语音口述、📷拍草稿纸（或 Ctrl+V 贴图），也支持大白话打字如「a等于1 b等于负2」「y=x2-2x-3」..."></textarea>
             <div class="chat-actions">
               <button class="btn btn-primary" id="btn-tutor-send" onclick="sendTutorMessage(false)">发送这一步</button>
-              <button class="btn btn-outline btn-sm" id="btn-tutor-hint" onclick="sendTutorMessage(true)">💡 升级提示</button>
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="btn btn-outline btn-sm" id="btn-tutor-voice" onclick="toggleVoiceInput()" title="语音口述这一步思路">🎤 语音说</button>
+                <label class="btn btn-outline btn-sm" id="btn-tutor-photo-label" title="拍草稿纸上的公式或辅助线直接交这一步" style="margin:0; cursor:pointer;">
+                  📷 拍草稿
+                  <input id="tutor-photo-input" type="file" accept="image/*" capture="environment" hidden onchange="sendTutorPhotoInput(this)" />
+                </label>
+                <button class="btn btn-outline btn-sm" id="btn-tutor-hint" onclick="sendTutorMessage(true)">💡 提示</button>
+              </div>
             </div>
           </div>
 

@@ -435,6 +435,41 @@ class LLMClient:
             "note": _extract_tag(content, "NOTE") or "识别完成，请核对数字与符号后开始。",
         }
 
+    def read_scratch_image(self, image_bytes: bytes, mime_type: str = "image/jpeg", step_goal: str = "") -> str:
+        """PRE_CHECK_MODEL：识别学生在草稿纸上写的手写步骤、公式或画的辅助线。"""
+        goal_hint = f"（当前正在做这一步：{step_goal}）" if step_goal else ""
+        prompt = (
+            f"你是中国初中数学老师。这张图片是学生手写的草稿纸作答或画的辅助线{goal_hint}。\n"
+            "请忠实、完整地抄录学生手写的公式、推导过程、数值结论或所画辅助线（不要帮学生改错，也不要自己解题！）。\n"
+            "数学公式请用 $...$ 行内 LaTeX 表示，直接输出识别到的学生作答内容即可。"
+        )
+        slot = "pre_check"
+        client = self._client(slot)
+        cfg = config.slot(slot)
+        data_url = f"data:{mime_type};base64,{base64.b64encode(image_bytes).decode('utf-8')}"
+        try:
+            resp = client.chat.completions.create(
+                model=cfg.model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    }
+                ],  # type: ignore[arg-type]
+                temperature=0.1,
+                max_tokens=min(1200, cfg.max_tokens),
+            )
+        except Exception as exc:
+            raise LLMError(f"草稿纸识图失败（{cfg.model}）：{exc}") from exc
+        self._record_usage(slot, resp)
+        text = (resp.choices[0].message.content or "").strip()
+        if not text:
+            raise LLMError("未识别到清晰的手写内容，请拍清楚草稿区域再试一次。")
+        return text
+
     def test_connection(self) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
         for slot in ("pre_check", "blueprint", "tutor"):

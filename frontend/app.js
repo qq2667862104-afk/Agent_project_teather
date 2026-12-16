@@ -444,14 +444,21 @@ function initUploadAndCropHandlers() {
 
   window.addEventListener("paste", (e) => {
     const studyActive = document.getElementById("tab-study").classList.contains("active");
+    if (!studyActive) return;
     const uploadVisible = !document.getElementById("view-upload").classList.contains("hidden");
-    if (!studyActive || !uploadVisible) return;
+    const tutorVisible = !document.getElementById("view-tutor").classList.contains("hidden");
+    if (!uploadVisible && !tutorVisible) return;
     for (const item of e.clipboardData?.items || []) {
       if (item.type.startsWith("image/")) {
         const f = item.getAsFile();
         if (f) {
-          toast("已读取剪贴板截图，请框选单道题！", "info");
-          openCropperForFile(f);
+          if (uploadVisible) {
+            toast("已读取剪贴板截图，请框选单道题！", "info");
+            openCropperForFile(f);
+          } else if (tutorVisible && state.session && !state.session.all_steps_passed) {
+            toast("检测到剪贴板草稿截图，正在识别这一步推导...", "info");
+            uploadTutorScratchFile(f);
+          }
           break;
         }
       }
@@ -835,6 +842,14 @@ function renderConfirmStage(session, note, isDemoFallback) {
   renderConfirmPreview();
 }
 
+function setStuckNote(text) {
+  const el = document.getElementById("confirm-stuck-note");
+  if (el) {
+    el.value = text;
+    el.focus();
+  }
+}
+
 function renderConfirmPreview() {
   setRichHtml(document.getElementById("confirm-math-preview"), document.getElementById("confirm-problem-text").value);
 }
@@ -917,9 +932,12 @@ function renderTutorStage(session) {
   (session.messages || []).forEach((m) => {
     const row = document.createElement("div");
     row.className = `msg-row ${m.role}`;
+    const thumbHtml = m.image_url
+      ? `<img class="chat-thumb" src="${escapeHtml(m.image_url)}" alt="草稿纸" onclick="window.open('${escapeHtml(m.image_url)}','_blank')" />`
+      : "";
     row.innerHTML = `
       <div class="msg-avatar">${m.role === "assistant" ? "师" : "我"}</div>
-      <div class="msg-bubble">${renderMarkdownWithMath(m.content)}</div>
+      <div class="msg-bubble">${thumbHtml}${renderMarkdownWithMath(m.content)}</div>
     `;
     box.appendChild(row);
     typesetMath(row);
@@ -932,9 +950,125 @@ function renderTutorStage(session) {
   btnVar.disabled = !allPassed;
   document.getElementById("btn-tutor-send").disabled = allPassed;
   document.getElementById("btn-tutor-hint").disabled = allPassed;
+  const voiceBtn = document.getElementById("btn-tutor-voice");
+  if (voiceBtn) voiceBtn.disabled = allPassed;
+  const photoInput = document.getElementById("tutor-photo-input");
+  if (photoInput) photoInput.disabled = allPassed;
+
+  // 渲染本步低阻力点选思维卡片（不含答案标记，完全由后端裁判判定）
+  const optBox = document.getElementById("tutor-options-box");
+  const optGrid = document.getElementById("tutor-options-grid");
+  const opts = !allPassed ? session.current_step_options || [] : [];
+  if (opts.length > 0) {
+    optGrid.innerHTML = "";
+    opts.forEach((o) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "option-card-btn";
+      btn.innerHTML = `<span class="option-letter">${escapeHtml(o.id)}</span><span class="math-content">${renderMarkdownWithMath(o.label)}</span>`;
+      btn.onclick = () => selectTutorOption(o.id);
+      optGrid.appendChild(btn);
+      typesetMath(btn);
+    });
+    optBox.classList.remove("hidden");
+  } else {
+    optBox.classList.add("hidden");
+  }
+
   hint.textContent = allPassed
     ? "🎉 太棒了！每一步都被独立裁判验收通过，立即做 1 道同构微变式当场巩固！"
-    : "🔒 蓝图物理隔离中：每步必须经独立裁判判定过关才会推进，绝不提前泄题";
+    : "🔒 蓝图物理隔离中：可点上方卡片、语音口述或拍草稿纸提交，裁判过关才推进下一步";
+}
+
+async function selectTutorOption(optionId) {
+  if (!state.session) return;
+  showLoading("独立裁判正在核对你的思路选择...");
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/tutor`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selected_option_id: optionId }),
+    });
+    state.session = data.session;
+    renderTutorStage(data.session);
+    if (data.all_steps_passed) toast("🎉 全部步骤过关！已解锁 1 道微变式验收！", "success");
+    else if (data.judge?.passed) toast("✅ 这一步思路完全正确，进入下一步！", "success");
+    else toast("再想想！看看 AI 老师给出的针对性提示", "info");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+function sendTutorPhotoInput(inputEl) {
+  const file = inputEl.files?.[0];
+  inputEl.value = "";
+  if (file) uploadTutorScratchFile(file);
+}
+
+async function uploadTutorScratchFile(file) {
+  if (!state.session) return;
+  showLoading("多模态视觉模型正在读取你的草稿纸推导...");
+  try {
+    const form = new FormData();
+    form.append("file", file, file.name || "scratch.jpg");
+    const data = await api(`/api/sessions/${state.session.id}/tutor/photo`, { method: "POST", body: form });
+    state.session = data.session;
+    renderTutorStage(data.session);
+    if (data.all_steps_passed) toast("🎉 草稿纸推导验收全部通过！解锁微变式！", "success");
+    else if (data.judge?.passed) toast("📷 草稿纸这一步过关！进入下一步！", "success");
+    else toast("已看懂你的草稿，看看老师的精准纠错提示再改一下！", "info");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+let voiceRec = null;
+let isRecordingVoice = false;
+
+function toggleVoiceInput() {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById("btn-tutor-voice");
+  if (!SpeechRec) {
+    return toast("当前浏览器不支持原生语音识别（推荐用 Chrome / Edge，或直接使用系统键盘语音输入）", "error");
+  }
+  if (isRecordingVoice && voiceRec) {
+    voiceRec.stop();
+    return;
+  }
+  voiceRec = new SpeechRec();
+  voiceRec.lang = "zh-CN";
+  voiceRec.continuous = false;
+  voiceRec.interimResults = true;
+  const input = document.getElementById("tutor-input");
+  const baseText = input.value ? input.value + " " : "";
+
+  voiceRec.onstart = () => {
+    isRecordingVoice = true;
+    btn.classList.add("btn-recording");
+    btn.textContent = "⏹️ 停止说话";
+    toast("🎤 请直接口述你的思路（如：a等于1 b等于负2...）", "info");
+  };
+  voiceRec.onresult = (event) => {
+    let transcript = "";
+    for (let i = 0; i < event.results.length; i++) {
+      transcript += event.results[i][0].transcript;
+    }
+    input.value = (baseText + transcript).trim();
+  };
+  voiceRec.onerror = (event) => {
+    toast(`语音识别未成功（${event.error}），请检查麦克风权限或改用点选卡片/拍草稿`, "error");
+  };
+  voiceRec.onend = () => {
+    isRecordingVoice = false;
+    btn.classList.remove("btn-recording");
+    btn.textContent = "🎤 语音说";
+    input.focus();
+  };
+  voiceRec.start();
 }
 
 async function sendTutorMessage(requestHint = false) {
