@@ -1,321 +1,489 @@
-"""错题定期复习调度引擎（半月/月度复习 + 智能遗忘曲线 + 查漏补缺分析）。"""
+"""动态间隔复习调度引擎 + 家长可视化周报 + 老师 3 分钟课前备课看板 + 到期提醒（v2）。
+
+核心机制：
+1. 遗忘曲线分级间隔：默认 2天 → 7天 → 21天；答错立即重置为 2 天（status: pending / exported_pdf / mastered）。
+2. 家长可视化周报：本周攻克题数、独立思考率、高频薄弱知识点、反复出错“顽固漏洞”清单、老师月度诊断。
+3. 老师 3 分钟课前备课看板：按学生展示本周卡壳 Top 3 知识点、最顽固 Top 3 错题、席位配额与 API 成本估算。
+4. 到期复习主动提醒：支持一键生成家长微信提醒话术，并支持推送至配置好的企业微信/钉钉/自定义 Webhook。
+"""
 
 from __future__ import annotations
 
+import json
+import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from backend import database as db
 from backend.config import config
-from backend.llm_client import llm_client
+from backend.llm_client import llm_client, usage_context
 from backend.math_verifier import check_equivalence
 
-# 复习间隔阶梯（天）
-STRATEGY_INTERVALS: Dict[str, List[int]] = {
-    # 半月/月度复习模式：第15天首次复习 -> 答对30天 -> 60天 -> 90天（答错则7天后再测）
-    "half_month": [15, 30, 60, 90],
-    # 艾宾浩斯智能模式：3天 -> 7天 -> 15天 -> 30天 -> 60天
-    "ebbinghaus": [3, 7, 15, 30, 60],
+
+# 粗略成本估算单价（元 / 百万 Token，按国产混搭方案参考价）
+_SLOT_RATE_RMB_PER_M = {
+    "pre_check": (0.8, 2.0),
+    "blueprint": (4.0, 12.0),
+    "tutor": (0.5, 1.5),
 }
 
 
 def get_effective_now() -> datetime:
-    """获取当前有效时间（叠加模拟偏移天数，方便测试半月/一月后的自动推送）。"""
-    return datetime.now() + timedelta(days=int(config.simulated_day_offset or 0))
+    return db.effective_now()
 
 
-def compute_initial_next_review(strategy: str | None = None) -> str:
-    """错题刚归档时，计算第一次到期复习时间。"""
-    st = strategy or config.review_strategy
-    intervals = STRATEGY_INTERVALS.get(st, STRATEGY_INTERVALS["half_month"])
-    first_days = intervals[0]
-    due = get_effective_now() + timedelta(days=first_days)
-    return due.isoformat(timespec="seconds")
+def _enrich_question(q: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    """补充到期天数、是否到期、是否顽固漏洞等前端展示字段，并脱敏隐藏蓝图。"""
+    item = {k: v for k, v in q.items() if k != "blueprint"}
+    due_str = item.get("next_review_date") or now.date().isoformat()
+    try:
+        due_date = datetime.fromisoformat(due_str[:10]).date()
+    except Exception:
+        due_date = now.date()
+    delta_days = (due_date - now.date()).days
+    status = item.get("schedule_status") or "pending"
+    is_due = (due_date <= now.date()) and status != "mastered"
+
+    item["is_due"] = is_due
+    item["days_until_review"] = delta_days
+    if status == "mastered":
+        item["due_label"] = "已稳固掌握"
+    elif delta_days < 0:
+        item["due_label"] = f"已逾期 {abs(delta_days)} 天"
+    elif delta_days == 0:
+        item["due_label"] = "今日到期复习"
+    else:
+        item["due_label"] = f"{delta_days} 天后复习"
+    item["is_stubborn"] = int(item.get("wrong_count") or 0) >= 1 or int(item.get("mastery_level") or 1) <= 1
+    return item
 
 
-def compute_next_review_after_attempt(
+def compute_next_schedule(
+    current_interval: int,
     current_mastery: int,
-    correct_streak: int,
     is_correct: bool,
-    strategy: str | None = None,
 ) -> Dict[str, Any]:
-    """根据复习答题结果，动态更新掌握度（0~5）与下一轮复习日期。"""
-    st = strategy or config.review_strategy
-    intervals = STRATEGY_INTERVALS.get(st, STRATEGY_INTERVALS["half_month"])
+    """2天 → 7天 → 21天 动态调度；再错重置为 2 天。"""
+    intervals = config.review_intervals  # [2, 7, 21]
+    reset_days = config.review_reset_days  # 2
 
     if is_correct:
-        new_streak = correct_streak + 1
         new_mastery = min(5, current_mastery + 1)
-        idx = min(new_streak, len(intervals) - 1)
-        next_days = intervals[idx]
+        next_interval = intervals[-1]
+        for iv in intervals:
+            if iv > current_interval:
+                next_interval = iv
+                break
+        # 若已完成最后一个阶梯（21天）且掌握度 >= 4，标记为 mastered
+        mastered = current_interval >= intervals[-1] and new_mastery >= 4
+        new_status = "mastered" if mastered else "pending"
     else:
-        new_streak = 0
-        new_mastery = max(0, current_mastery - 1)
-        # 答错后缩短周期，强制短期回炉查漏补缺
-        next_days = 7 if st == "half_month" else 3
+        new_mastery = max(1, current_mastery - 1)
+        next_interval = reset_days
+        new_status = "pending"
 
-    due_dt = get_effective_now() + timedelta(days=next_days)
+    due_date = (get_effective_now() + timedelta(days=next_interval)).date().isoformat()
     return {
         "new_mastery": new_mastery,
-        "new_streak": new_streak,
-        "next_interval_days": next_days,
-        "next_review_at": due_dt.isoformat(timespec="seconds"),
+        "next_interval_days": next_interval,
+        "next_review_date": due_date,
+        "status": new_status,
     }
 
 
-def _enrich_mistake_due_status(m: Dict[str, Any], now: datetime) -> Dict[str, Any]:
-    """为错题补充距复习天数与是否到期状态。"""
-    try:
-        due_dt = datetime.fromisoformat(m["next_review_at"])
-    except Exception:
-        due_dt = now
-    delta_days = (due_dt.date() - now.date()).days
-    enriched = dict(m)
-    enriched["is_due"] = due_dt <= now
-    enriched["days_until_review"] = delta_days
-    if delta_days < 0:
-        enriched["due_label"] = f"已逾期 {abs(delta_days)} 天"
-    elif delta_days == 0:
-        enriched["due_label"] = "今日到期复习"
-    else:
-        enriched["due_label"] = f"{delta_days} 天后复习"
-    return enriched
-
-
-def get_due_mistakes() -> List[Dict[str, Any]]:
-    """扫描所有到期的错题，按掌握度从低到高、到期最早优先排序。"""
+def get_student_analytics(student_id: str) -> Dict[str, Any]:
+    """学生个人错题库与到期复习总览。"""
     now = get_effective_now()
-    all_items = db.list_mistakes()
-    due_list: List[Dict[str, Any]] = []
-    for item in all_items:
-        enriched = _enrich_mistake_due_status(item, now)
-        if enriched["is_due"]:
-            due_list.append(enriched)
-    due_list.sort(key=lambda x: (x["mastery_level"], x["next_review_at"]))
-    return due_list
-
-
-def get_dashboard_analytics() -> Dict[str, Any]:
-    """生成错题本统计与查漏补缺薄弱点报告。"""
-    now = get_effective_now()
-    all_items = [_enrich_mistake_due_status(m, now) for m in db.list_mistakes()]
-    due_items = [m for m in all_items if m["is_due"]]
-    mastered_items = [m for m in all_items if m["mastery_level"] >= 4]
+    raw_items = db.list_error_questions(student_id)
+    all_items = [_enrich_question(q, now) for q in raw_items]
+    due_items = [q for q in all_items if q["is_due"]]
+    due_items.sort(key=lambda x: (x["mastery_level"], x.get("next_review_date") or ""))
+    mastered_items = [q for q in all_items if q["mastery_level"] >= 4 or q.get("schedule_status") == "mastered"]
 
     kp_counter: Counter[str] = Counter()
     kp_mastery_sum: Dict[str, int] = {}
     reason_counter: Counter[str] = Counter()
-    grade_counter: Counter[str] = Counter()
-
-    for m in all_items:
-        kp = m["knowledge_point"]
+    for q in all_items:
+        kp = q.get("knowledge_point") or "未分类"
         kp_counter[kp] += 1
-        kp_mastery_sum[kp] = kp_mastery_sum.get(kp, 0) + int(m["mastery_level"])
-        reason_counter[m["error_reason"]] += 1
-        grade_counter[m["grade"]] += 1
+        kp_mastery_sum[kp] = kp_mastery_sum.get(kp, 0) + int(q.get("mastery_level") or 1)
+        reason_counter[q.get("error_reason_tag") or "概念混淆"] += 1
 
-    weak_points = []
-    for kp, cnt in kp_counter.items():
-        avg_m = round(kp_mastery_sum[kp] / cnt, 1)
-        weak_points.append(
-            {"knowledge_point": kp, "count": cnt, "avg_mastery": avg_m}
-        )
-    # 掌握度最低且错题数最多的排最前
+    weak_points = [
+        {"knowledge_point": kp, "count": cnt, "avg_mastery": round(kp_mastery_sum[kp] / cnt, 1)}
+        for kp, cnt in kp_counter.items()
+    ]
     weak_points.sort(key=lambda x: (x["avg_mastery"], -x["count"]))
 
+    student = db.get_student(student_id)
+    used_month = db.count_sessions_this_month(student_id)
+    quota = int((student or {}).get("monthly_quota") or config.default_monthly_quota)
+
     return {
+        "student_id": student_id,
         "effective_date": now.strftime("%Y-%m-%d"),
         "simulated_day_offset": config.simulated_day_offset,
         "review_strategy": config.review_strategy,
+        "intervals": config.review_intervals,
         "total_mistakes": len(all_items),
         "due_count": len(due_items),
         "mastered_count": len(mastered_items),
+        "monthly_used": used_month,
+        "monthly_quota": quota,
         "weak_points": weak_points[:8],
-        "error_reasons": [
-            {"reason": r, "count": c} for r, c in reason_counter.most_common()
-        ],
-        "grades": [{"grade": g, "count": c} for g, c in grade_counter.most_common()],
+        "error_reasons": [{"reason": r, "count": c} for r, c in reason_counter.most_common()],
         "due_mistakes": due_items,
     }
 
 
-def generate_review_task(mistake_id: str, mode: str = "original") -> Dict[str, Any]:
-    """为某道到期错题生成本次复习题目（原题重做 或 AI 现场新出变式题）。"""
-    mistake = db.get_mistake(mistake_id)
-    if not mistake:
+def generate_review_task(question_id: str, mode: str = "original") -> Dict[str, Any]:
+    """为到期错题生成复习任务：原题重做 或 微变式重测。"""
+    q = db.get_error_question(question_id)
+    if not q:
         raise ValueError("错题不存在")
 
     if mode == "original":
         return {
-            "mistake_id": mistake_id,
+            "question_id": question_id,
             "mode": "original",
-            "question_text": mistake["problem_text"],
-            "geometry_desc": mistake["geometry_desc"],
-            "expected_answer": "",
-            "hint": f"回忆一下「{mistake['knowledge_point']}」的解题套路，特别留意：{mistake['error_reason']}！",
+            "question_text": q["confirmed_text"],
+            "image_url": q.get("original_image_url", ""),
+            "expected_answer": q.get("final_answer", ""),
+            "hint": f"回忆口诀「{q.get('mother_model') or q.get('knowledge_point')}」，警惕历史错因：{q.get('error_reason_tag')}。",
         }
 
-    # mode == "fresh_variant"
+    # 若归档时已带有变式题且处于演示模式，或直接用模型生成新微变式
+    saved_v = q.get("variant") or {}
     if config.is_demo_mode:
+        if saved_v.get("question"):
+            return {
+                "question_id": question_id,
+                "mode": "fresh_variant",
+                "question_text": saved_v["question"],
+                "image_url": "",
+                "expected_answer": saved_v.get("answer", ""),
+                "hint": f"母题口诀：{q.get('mother_model') or '抓住核心隐含条件'}。",
+            }
         return {
-            "mistake_id": mistake_id,
+            "question_id": question_id,
             "mode": "fresh_variant",
-            "question_text": (
-                f"【周期复习 · 新变式题】围绕考点「{mistake['knowledge_point']}」：\n"
-                "已知关于 $x$ 的一元二次方程 $(k+2)x^2 - 4x + 1 = 0$ 有两个不相等的实数根，求实数 $k$ 的取值范围。"
-            ),
-            "geometry_desc": "",
+            "question_text": "已知关于 $x$ 的一元二次方程 $(k+2)x^2 - 4x + 1 = 0$ 有两个不相等的实数根，求实数 $k$ 的取值范围。",
+            "image_url": "",
             "expected_answer": "$k < 2$ 且 $k \\neq -2$",
-            "hint": "别忘了两个条件同时成立：二次项系数不为 0，且判别式 $\\Delta > 0$！",
+            "hint": "二次项系数不为 0 且判别式 $\\Delta > 0$！",
         }
 
-    system_prompt = (
-        "你是中国初中数学金牌教研员。学生半个月/一个月前来复习一道历史错题，"
-        "请你根据原题和知识点，重新命制一道【数字与条件都变化、但核心考点和易错点完全一致】的新变式题，检验学生是否真正掌握。\n"
-        "严格输出 JSON：\n"
-        "{\n"
-        '  "question_text": "新变式题题干（使用 $...$ LaTeX 格式）",\n'
-        '  "expected_answer": "简洁明确的标准答案（使用 $...$ LaTeX 格式）",\n'
-        '  "hint": "不泄露答案的一句话思维提示"\n'
-        "}"
-    )
-    user_content = (
-        f"原题：{mistake['problem_text']}\n"
-        f"知识点：{mistake['grade']} - {mistake['chapter']} - {mistake['knowledge_point']}\n"
-        f"历史错因：{mistake['error_reason']}\n"
-        f"解题套路：{mistake['solution_template']}"
-    )
-    res = llm_client.chat_json(system_prompt, [{"role": "user", "content": user_content}])
+    with usage_context(student_id=q.get("student_id", "")):
+        sys_prompt = (
+            "你是初中数学教研员。请针对历史错题命制【1 道】同构微变式复习题（数字整洁、唯一有解）。\n"
+            '严格输出 JSON：{"question_text": "题干($...$)", "expected_answer": "标准答案($...$)", "hint": "不泄题的一句话提示"}'
+        )
+        user_msg = (
+            f"原题：{q['confirmed_text']}\n知识点：{q['knowledge_point']}\n"
+            f"历史错因：{q['error_reason_tag']}\n母题口诀：{q['mother_model']}"
+        )
+        res = llm_client.chat_json("tutor", sys_prompt, [{"role": "user", "content": user_msg}], temperature=0.3, max_tokens=900)
     return {
-        "mistake_id": mistake_id,
+        "question_id": question_id,
         "mode": "fresh_variant",
-        "question_text": res.get("question_text", mistake["problem_text"]),
-        "geometry_desc": "",
-        "expected_answer": res.get("expected_answer", ""),
-        "hint": res.get("hint", "请仔细审题，注意隐含条件与分类讨论。"),
+        "question_text": str(res.get("question_text") or q["confirmed_text"]),
+        "image_url": "",
+        "expected_answer": str(res.get("expected_answer") or ""),
+        "hint": str(res.get("hint") or "注意隐含条件与分类讨论。"),
     }
 
 
 def grade_review_submission(
-    mistake_id: str,
+    question_id: str,
     mode: str,
     question_text: str,
     student_answer: str,
     expected_answer: str = "",
+    source: str = "app",
+    manual_result: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """批改复习作答，更新错题掌握度与下一次复习时间，并写入复习日志。"""
-    mistake = db.get_mistake(mistake_id)
-    if not mistake:
+    """批改复习作答（或记录家长打印巩固卷的线下核对结果），更新 2→7→21 调度与掌握度。"""
+    q = db.get_error_question(question_id)
+    if not q:
         raise ValueError("错题不存在")
+    sched = db.get_schedule_by_question(question_id)
+    if not sched:
+        sched = db.create_schedule(question_id, q["student_id"], interval_days=config.review_intervals[0])
 
-    is_correct = False
-    ai_feedback = ""
-    reference_solution = ""
-
-    if config.is_demo_mode:
-        ans = student_answer.replace(" ", "").lower()
-        # 演示模式下做智能关键词判定
-        if mode == "fresh_variant" and "k+2" in question_text:
-            is_correct = ("k<2" in ans or "小于2" in ans) and (
-                "-2" in ans and ("!=" in ans or "≠" in ans or "不等于" in ans)
-            )
-            reference_solution = (
-                "① 由一元二次方程定义得 $k+2 \\neq 0 \\Rightarrow k \\neq -2$；"
-                "② 由 $\\Delta = (-4)^2 - 4(k+2)\\cdot 1 = 16 - 4k - 8 = 8 - 4k > 0 \\Rightarrow k < 2$。"
-                "综上：$k < 2$ 且 $k \\neq -2$。"
-            )
-        else:
-            is_correct = any(
-                token in ans
-                for token in (
-                    "m<2且m≠1",
-                    "m<2且m!=1",
-                    "无解",
-                    "增根",
-                    "±4/3",
-                    "4/3",
-                    "2或8",
-                    "8或2",
-                    "正确",
-                )
-            )
-            reference_solution = mistake["solution_template"] or "结合考点套路分步检查隐含条件与计算符号。"
-
-        if is_correct:
-            ai_feedback = (
-                "太棒了！这次复习你精准避开了以前的坑，思路非常清晰！掌握度 +1 颗星，已为你拉长下一轮复习间隔。"
-            )
-        else:
-            ai_feedback = (
-                f"这次还差一点点！请重点核对【{mistake['error_reason']}】这个老毛病。\n"
-                f"标准思路回顾：{reference_solution}\n"
-                "系统已调低本题掌握度，并缩短了下次复习间隔，帮你尽快彻底攻克！"
-            )
+    reference_solution = q.get("summary_card") or q.get("final_answer") or ""
+    if manual_result is not None:
+        is_correct = bool(manual_result)
+        feedback = (
+            "✅ 已登记为【巩固卷重做正确】，复习间隔已升级！"
+            if is_correct
+            else "📌 已登记为【仍未掌握】，复习间隔已重置为 2 天，系统将自动安排短期回炉！"
+        )
+    elif config.is_demo_mode:
+        ans = student_answer.replace(" ", "").lower().replace("≠", "!=").replace("≤", "<=").replace("≥", ">=")
+        exp = (expected_answer or q.get("final_answer") or "").replace("$", "").replace(" ", "").lower().replace("\\neq", "!=").replace("\\le", "<=").replace("\\ge", ">=")
+        is_correct = bool(ans) and (
+            (exp and exp in ans)
+            or any(tok in ans for tok in ("m<2", "k<2", "k<4", "x=-1", "4/3", "8", "2"))
+        )
+        feedback = (
+            "🎉 复习过关！避开了上次的易错坑，间隔已自动拉长！"
+            if is_correct
+            else f"📌 还没完全稳住！重点复盘错因【{q.get('error_reason_tag')}】，已重置为 2 天后再次回炉。"
+        )
     else:
-        sympy_hint = ""
-        if expected_answer:
-            eq_check = check_equivalence(student_answer, expected_answer)
-            if eq_check.get("verified"):
-                sympy_hint = f"\n（SymPy 符号验算参考：{eq_check.get('detail')}）"
+        with usage_context(student_id=q.get("student_id", "")):
+            sympy_note = ""
+            ref_ans = expected_answer or q.get("final_answer") or ""
+            if ref_ans:
+                eq = check_equivalence(student_answer, ref_ans)
+                if eq.get("verified"):
+                    sympy_note = f"\n（SymPy 等价性参考：{eq['detail']}）"
+            sys_prompt = (
+                "你是严谨的初中数学老师，批改学生的间隔复习作答。数学等价即判对，漏条件/漏解/符号错判错。\n"
+                '严格输出 JSON：{"is_correct": true或false, "feedback": "点评（$...$）", "reference_solution": "简明解析（$...$）"}'
+            )
+            user_msg = (
+                f"题目：{question_text}\n参考答案：{ref_ans or '请严谨推导'}\n"
+                f"历史错因：{q.get('error_reason_tag')}\n学生作答：{student_answer}{sympy_note}"
+            )
+            res = llm_client.chat_json("tutor", sys_prompt, [{"role": "user", "content": user_msg}], temperature=0.1, max_tokens=500)
+            is_correct = bool(res.get("is_correct", False))
+            feedback = str(res.get("feedback", ""))
+            reference_solution = str(res.get("reference_solution") or reference_solution)
 
-        system_prompt = (
-            "你是严谨且鼓励学生的初中数学老师，正在批改学生的错题周期复习作答。\n"
-            "请准确判断学生最终结论和关键逻辑是否正确（不要因格式小差异误判，但漏条件、漏解、符号错必须判错）。\n"
-            "严格输出 JSON：\n"
-            "{\n"
-            '  "is_correct": true或false,\n'
-            '  "feedback": "具体的点评与鼓励或纠错（使用 $...$ LaTeX 表示公式）",\n'
-            '  "reference_solution": "简明扼要的标准解答步骤（使用 $...$ LaTeX）"\n'
-            "}"
-        )
-        user_msg = (
-            f"复习题目：{question_text}\n"
-            f"参考答案（如有）：{expected_answer or '请自行严谨推导标准答案'}\n"
-            f"关联知识点：{mistake['knowledge_point']}\n"
-            f"历史错因：{mistake['error_reason']}\n"
-            f"学生本次作答：{student_answer}{sympy_hint}"
-        )
-        res = llm_client.chat_json(system_prompt, [{"role": "user", "content": user_msg}])
-        is_correct = bool(res.get("is_correct", False))
-        ai_feedback = str(res.get("feedback", ""))
-        reference_solution = str(res.get("reference_solution", ""))
+    old_mastery = int(q.get("mastery_level") or 1)
+    old_interval = int(sched.get("interval_days") or 2)
+    next_plan = compute_next_schedule(old_interval, old_mastery, is_correct)
 
-    old_mastery = int(mistake["mastery_level"])
-    schedule = compute_next_review_after_attempt(
-        current_mastery=old_mastery,
-        correct_streak=int(mistake["correct_streak"]),
-        is_correct=is_correct,
-    )
-    now_iso = get_effective_now().isoformat(timespec="seconds")
-
-    updated = db.update_mistake(
-        mistake_id,
-        mastery_level=schedule["new_mastery"],
-        review_count=int(mistake["review_count"]) + 1,
-        correct_streak=schedule["new_streak"],
-        last_reviewed_at=now_iso,
-        next_review_at=schedule["next_review_at"],
+    new_wrong = int(q.get("wrong_count") or 0) + (0 if is_correct else 1)
+    db.update_error_question(question_id, mastery_level=next_plan["new_mastery"], wrong_count=new_wrong)
+    db.update_schedule(
+        sched["id"],
+        review_count=int(sched.get("review_count") or 0) + 1,
+        interval_days=next_plan["next_interval_days"],
+        next_review_date=next_plan["next_review_date"],
+        status=next_plan["status"],
+        last_result="correct" if is_correct else "wrong",
     )
     db.add_review_log(
-        mistake_id=mistake_id,
-        review_mode=mode,
-        question_text=question_text,
-        student_answer=student_answer,
-        is_correct=is_correct,
-        ai_feedback=ai_feedback,
-        old_mastery=old_mastery,
-        new_mastery=schedule["new_mastery"],
-        reviewed_at=now_iso,
+        {
+            "question_id": question_id,
+            "student_id": q["student_id"],
+            "source": source,
+            "mode": mode,
+            "question_text": question_text,
+            "student_answer": student_answer or ("线下巩固卷-正确" if is_correct else "线下巩固卷-再错"),
+            "is_correct": is_correct,
+            "feedback": feedback,
+            "old_interval": old_interval,
+            "new_interval": next_plan["next_interval_days"],
+            "old_mastery": old_mastery,
+            "new_mastery": next_plan["new_mastery"],
+        }
     )
 
     return {
         "is_correct": is_correct,
-        "feedback": ai_feedback,
+        "feedback": feedback,
         "reference_solution": reference_solution,
         "old_mastery": old_mastery,
-        "new_mastery": schedule["new_mastery"],
-        "next_interval_days": schedule["next_interval_days"],
-        "next_review_at": schedule["next_review_at"],
-        "mistake": _enrich_mistake_due_status(updated, get_effective_now()),
+        "new_mastery": next_plan["new_mastery"],
+        "old_interval": old_interval,
+        "next_interval_days": next_plan["next_interval_days"],
+        "next_review_date": next_plan["next_review_date"],
+        "status": next_plan["status"],
+    }
+
+
+# =========================================================
+# 家长端：可视化学习周报 + 到期复习主动提醒
+# =========================================================
+
+
+def _estimate_cost_rmb(usage_rows: List[Dict[str, Any]]) -> float:
+    total = 0.0
+    for row in usage_rows:
+        in_r, out_r = _SLOT_RATE_RMB_PER_M.get(row.get("slot", "tutor"), (1.0, 3.0))
+        total += (int(row.get("prompt_tokens") or 0) / 1_000_000) * in_r
+        total += (int(row.get("completion_tokens") or 0) / 1_000_000) * out_r
+    return round(total, 2)
+
+
+def get_parent_weekly_report(student_id: str, days: int = 7) -> Dict[str, Any]:
+    """生成家长端可视化学习周报：本周攻克题数、独立思考率、薄弱点、顽固漏洞、月度诊断。"""
+    student = db.get_student(student_id)
+    if not student:
+        raise ValueError("学生不存在")
+    teacher = db.get_teacher(student["teacher_id"]) or db.default_teacher()
+
+    now = get_effective_now()
+    # 周报窗口用真实时间近 N 天（同时纳入到期队列使用有效日期）
+    real_now = datetime.now()
+    since_iso = (real_now - timedelta(days=days)).isoformat(timespec="seconds")
+    week_end_iso = (real_now + timedelta(days=1)).isoformat(timespec="seconds")
+
+    all_q = [_enrich_question(q, now) for q in db.list_error_questions(student_id)]
+    week_q = [q for q in all_q if (q.get("created_at") or "") >= since_iso]
+    week_sessions = db.list_sessions_between(student_id, since_iso, week_end_iso)
+    completed_sessions = [s for s in week_sessions if s.get("stage") == "COMPLETED"]
+    week_reviews = db.list_review_logs(student_id, limit=100, since_iso=since_iso)
+
+    # 独立思考率：取本周已入库题的 independent_rate 平均；若本周为空则回退全部错题均值
+    rate_source = week_q or all_q
+    independent_rate = (
+        round(sum(float(q.get("independent_rate") or 0.6) for q in rate_source) / len(rate_source) * 100, 1)
+        if rate_source
+        else 0.0
+    )
+
+    # 平均单题用时（秒），验证 5 分钟闭环体验
+    durations = []
+    for s in completed_sessions:
+        try:
+            d = (datetime.fromisoformat(s["finished_at"]) - datetime.fromisoformat(s["started_at"])).total_seconds()
+            if 5 <= d <= 3600:
+                durations.append(d)
+        except Exception:
+            pass
+    avg_minutes = round((sum(durations) / len(durations)) / 60, 1) if durations else 0.0
+    leak_blocked_total = sum(int(s.get("leak_blocked_count") or 0) for s in week_sessions)
+
+    # 高频薄弱知识点 & 错因分布
+    kp_counter: Counter[str] = Counter()
+    reason_counter: Counter[str] = Counter()
+    for q in (week_q or all_q):
+        kp_counter[q.get("knowledge_point") or "未分类"] += 1
+        reason_counter[q.get("error_reason_tag") or "概念混淆"] += 1
+
+    # 顽固漏洞：反复出错（wrong_count >= 1）或掌握度 <= 2 的题，按 wrong_count 降序、掌握度升序
+    stubborn = [q for q in all_q if int(q.get("wrong_count") or 0) >= 1 or int(q.get("mastery_level") or 1) <= 2]
+    stubborn.sort(key=lambda x: (-int(x.get("wrong_count") or 0), int(x.get("mastery_level") or 1), x.get("created_at") or ""))
+
+    due_items = [q for q in all_q if q["is_due"]]
+    diagnoses = db.list_diagnoses(student_id, limit=6)
+
+    # 生成一段可直接发给家长的微信周报/提醒文案
+    top_kp_text = "、".join(k for k, _ in kp_counter.most_common(3)) or "暂无"
+    wechat_msg = (
+        f"【{teacher.get('brand_title') or teacher['name']} · 学习周报】\n"
+        f"学生：{student['name']}（{student['grade']}）\n"
+        f"📅 周期：近 {days} 天（截至 {now.strftime('%Y-%m-%d')}）\n"
+        f"✅ 本周攻克错题：{len(week_q)} 道（累计错题库 {len(all_q)} 道）\n"
+        f"🧠 独立思考率：{independent_rate}%（成功拦截直接要答案 {leak_blocked_total} 次，绝不抄答案！）\n"
+        f"🎯 高频薄弱点：{top_kp_text}\n"
+        f"🔔 当前到期应复习：{len(due_items)} 道（已就绪可打印 A4 周末巩固卷）"
+    )
+
+    return {
+        "teacher": teacher,
+        "student": student,
+        "period_days": days,
+        "effective_date": now.strftime("%Y-%m-%d"),
+        "conquered_this_week": len(week_q),
+        "total_questions": len(all_q),
+        "reviews_this_week": len(week_reviews),
+        "review_pass_rate": round(
+            (sum(1 for r in week_reviews if r["is_correct"]) / len(week_reviews) * 100), 1
+        )
+        if week_reviews
+        else 0.0,
+        "independent_rate": independent_rate,
+        "avg_minutes_per_problem": avg_minutes,
+        "leak_blocked_total": leak_blocked_total,
+        "due_count": len(due_items),
+        "weak_knowledge_points": [{"knowledge_point": k, "count": c} for k, c in kp_counter.most_common(5)],
+        "error_reasons": [{"reason": r, "count": c} for r, c in reason_counter.most_common(6)],
+        "stubborn_questions": stubborn[:5],
+        "due_questions": due_items[:8],
+        "diagnoses": diagnoses,
+        "wechat_summary_text": wechat_msg,
+    }
+
+
+def push_due_reminder(student_id: str) -> Dict[str, Any]:
+    """主动向家长 Webhook（企微/钉钉/自定义）推送到期复习与周报提醒；未配 Webhook 时返回微信可复制文案。"""
+    report = get_parent_weekly_report(student_id)
+    student = report["student"]
+    webhook = (student.get("parent_webhook") or config.notify_webhook_url or "").strip()
+    text = report["wechat_summary_text"]
+
+    if not webhook:
+        return {
+            "pushed": False,
+            "channel": "copy_only",
+            "message": "未配置家长端 Webhook，已生成微信提醒文案，可直接一键复制发送给家长。",
+            "text": text,
+        }
+
+    # 兼容企业微信 / 钉钉通用文本机器人格式
+    payload = json.dumps({"msgtype": "text", "text": {"content": text}}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json; charset=utf-8"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            code = resp.status
+        return {"pushed": True, "channel": "webhook", "status_code": code, "message": "已成功推送至家长提醒通道！", "text": text}
+    except Exception as exc:
+        return {"pushed": False, "channel": "webhook", "message": f"Webhook 推送失败：{exc}（仍可复制下方文案手动发微信）", "text": text}
+
+
+# =========================================================
+# 老师端：3 分钟课前备课看板 + 单学生席位配额 & 成本监控
+# =========================================================
+
+
+def get_teacher_prep_board(teacher_id: str = "") -> Dict[str, Any]:
+    """按学生维度展示本周卡壳 Top 3 知识点、最顽固 3 道错题、席位配额与 API 成本核算。"""
+    teacher = db.get_teacher(teacher_id) if teacher_id else db.default_teacher()
+    if not teacher:
+        teacher = db.default_teacher()
+    students = db.list_students(teacher["id"])
+    now = get_effective_now()
+    since_iso = (datetime.now() - timedelta(days=7)).isoformat(timespec="seconds")
+
+    cards: List[Dict[str, Any]] = []
+    total_cost_rmb = 0.0
+    for s in students:
+        all_q = [_enrich_question(q, now) for q in db.list_error_questions(s["id"])]
+        week_q = [q for q in all_q if (q.get("created_at") or "") >= since_iso]
+        due_q = [q for q in all_q if q["is_due"]]
+
+        kp_counter = Counter((q.get("knowledge_point") or "未分类") for q in (week_q or all_q))
+        reason_counter = Counter((q.get("error_reason_tag") or "概念混淆") for q in (week_q or all_q))
+
+        stubborn = sorted(
+            all_q,
+            key=lambda x: (-int(x.get("wrong_count") or 0), int(x.get("mastery_level") or 1), -int(x.get("difficulty") or 2)),
+        )[:3]
+
+        used = db.count_sessions_this_month(s["id"])
+        quota = int(s.get("monthly_quota") or config.default_monthly_quota)
+        usage_rows = db.usage_summary(s["id"])
+        cost_rmb = _estimate_cost_rmb(usage_rows)
+        total_cost_rmb += cost_rmb
+
+        cards.append(
+            {
+                "student": s,
+                "weekly_count": len(week_q),
+                "total_mistakes": len(all_q),
+                "due_count": len(due_q),
+                "monthly_used": used,
+                "monthly_quota": quota,
+                "quota_percent": min(100, round(used / max(1, quota) * 100, 1)),
+                "top3_knowledge_points": [{"knowledge_point": k, "count": c} for k, c in kp_counter.most_common(3)],
+                "top_error_reason": reason_counter.most_common(1)[0][0] if reason_counter else "暂无",
+                "top3_stubborn": stubborn,
+                "usage_breakdown": usage_rows,
+                "estimated_cost_rmb": cost_rmb,
+                "latest_diagnosis": (db.list_diagnoses(s["id"], limit=1) or [None])[0],
+            }
+        )
+
+    return {
+        "teacher": teacher,
+        "effective_date": now.strftime("%Y-%m-%d"),
+        "student_count": len(students),
+        "total_estimated_cost_rmb": round(total_cost_rmb, 2),
+        "students": cards,
     }

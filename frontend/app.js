@@ -1,29 +1,46 @@
-/* 数智伴学 · 初中数学 AI 智能体前端逻辑 */
+/* 数智伴学 v2.0 前端交互逻辑：框选裁题 + 五阶段防泄题状态机 + 家长周报与 A4 巩固卷 + 老师备课看板 */
 
 const state = {
   config: null,
-  session: null,
-  readyForExpand: false,
-  archivedMistake: null,
-  activeReview: null,
   presets: {},
+  teacher: null,
+  students: [],
+  activeStudentId: "",
   errorReasonTags: [],
+  session: null,
+  archivedQuestion: null,
+  activeReview: null,
+  tutorTimerHandle: null,
+  // 拍照框选裁题状态
+  crop: {
+    image: null,
+    rotation: 0,
+    rect: null, // {x, y, w, h} in canvas CSS/internal coords
+    dragging: false,
+    startX: 0,
+    startY: 0,
+  },
 };
 
-// ==========================================
-// 工具函数：API 请求、LaTeX 渲染、Toast、Loading
-// ==========================================
+const ROUTE_LABELS = {
+  multimodal_blueprint: "多模态旗舰（原图+题干）",
+  algebra_deep_sympy: "深度文本 + SymPy 验算",
+  algebra_fast_sympy: "低价快路 + SymPy 验算",
+  demo: "内置教研蓝图（演示）",
+};
+
+// =========================================================
+// 通用工具
+// =========================================================
 
 async function api(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.detail || `请求失败 (${res.status})`);
-  }
+  if (!res.ok) throw new Error(data.detail || `请求失败 (${res.status})`);
   return data;
 }
 
-function showLoading(text = "AI 老师正在认真思考与验算中...") {
+function showLoading(text = "AI 私教正在思考与验算中...") {
   document.getElementById("loading-text").textContent = text;
   document.getElementById("loading-overlay").classList.remove("hidden");
 }
@@ -38,7 +55,7 @@ function toast(msg, type = "info") {
   el.className = `toast ${type}`;
   el.textContent = msg;
   box.appendChild(el);
-  setTimeout(() => el.remove(), 3400);
+  setTimeout(() => el.remove(), 3600);
 }
 
 function escapeHtml(str) {
@@ -49,42 +66,34 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-/**
- * 轻量 Markdown -> HTML，同时完整保护 $...$ 和 $$...$$ 公式不被破坏
- */
 function renderMarkdownWithMath(rawText) {
   const text = String(rawText || "");
-  const mathHolders = [];
+  const holders = [];
   const protectedText = text.replace(/(\$\$[\s\S]+?\$\$|\$[^\n$]+?\$)/g, (m) => {
-    const idx = mathHolders.length;
-    mathHolders.push(m);
-    return `@@MATH_${idx}@@`;
+    holders.push(m);
+    return `@@MATH_${holders.length - 1}@@`;
   });
-
   let html = escapeHtml(protectedText)
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\n/g, "<br>");
-
-  mathHolders.forEach((math, idx) => {
-    html = html.replace(`@@MATH_${idx}@@`, math);
+  holders.forEach((m, i) => {
+    html = html.replace(`@@MATH_${i}@@`, m);
   });
   return html;
 }
 
-function typesetMath(element) {
-  if (!element || typeof renderMathInElement !== "function") return;
+function typesetMath(el) {
+  if (!el || typeof renderMathInElement !== "function") return;
   try {
-    renderMathInElement(element, {
+    renderMathInElement(el, {
       delimiters: [
         { left: "$$", right: "$$", display: true },
         { left: "$", right: "$", display: false },
       ],
       throwOnError: false,
     });
-  } catch (_) {
-    // 忽略局部公式解析异常
-  }
+  } catch (_) {}
 }
 
 function setRichHtml(el, rawText) {
@@ -93,14 +102,14 @@ function setRichHtml(el, rawText) {
   typesetMath(el);
 }
 
-function insertSymbol(inputId, symbol) {
+function insertSymbol(inputId, sym) {
   const el = document.getElementById(inputId);
   if (!el) return;
-  const start = el.selectionStart || el.value.length;
-  const end = el.selectionEnd || el.value.length;
-  el.value = el.value.slice(0, start) + symbol + el.value.slice(end);
+  const s = el.selectionStart ?? el.value.length;
+  const e = el.selectionEnd ?? el.value.length;
+  el.value = el.value.slice(0, s) + sym + el.value.slice(e);
   el.focus();
-  el.selectionStart = el.selectionEnd = start + symbol.length;
+  el.selectionStart = el.selectionEnd = s + sym.length;
 }
 
 function renderStars(level) {
@@ -108,26 +117,81 @@ function renderStars(level) {
   return "★".repeat(n) + "☆".repeat(5 - n);
 }
 
-// ==========================================
-// 初始化与顶部导航
-// ==========================================
+function fmtMMSS(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
 
-async function bootstrap() {
+// =========================================================
+// 初始化 & 学生席位切换
+// =========================================================
+
+let uploadHandlersBound = false;
+
+async function bootstrap(keepTab = false) {
   try {
-    const data = await api("/api/bootstrap");
+    const urlParams = new URLSearchParams(window.location.search);
+    if (!state.activeStudentId && urlParams.get("student")) {
+      state.activeStudentId = urlParams.get("student");
+    }
+    const q = state.activeStudentId ? `?student_id=${encodeURIComponent(state.activeStudentId)}` : "";
+    const data = await api(`/api/bootstrap${q}`);
     state.config = data.config;
     state.presets = data.config.presets || {};
+    state.teacher = data.teacher;
+    state.students = data.students || [];
+    state.activeStudentId = data.active_student_id;
     state.errorReasonTags = data.error_reason_tags || [];
 
+    if (data.teacher?.brand_title) {
+      document.getElementById("topbar-brand-sub").textContent = data.teacher.brand_title;
+    }
+    renderStudentSwitcher();
     updateModeChip();
     renderSampleProblems(data.sample_problems || []);
     renderRecentSessions(data.recent_sessions || []);
     populateErrorReasonFilter();
     updateAnalyticsBadges(data.analytics);
-    initUploadHandlers();
+
+    if (!uploadHandlersBound) {
+      initUploadAndCropHandlers();
+      uploadHandlersBound = true;
+    }
+    if (!keepTab && urlParams.get("tab")) {
+      switchTab(urlParams.get("tab"));
+    }
   } catch (err) {
     toast(`初始化失败：${err.message}`, "error");
   }
+}
+
+function renderStudentSwitcher() {
+  const sel = document.getElementById("student-switcher");
+  sel.innerHTML = "";
+  state.students.forEach((s) => {
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = `👤 ${s.name}（${s.grade}）`;
+    sel.appendChild(opt);
+  });
+  if (state.activeStudentId) sel.value = state.activeStudentId;
+}
+
+async function onSwitchStudent() {
+  state.activeStudentId = document.getElementById("student-switcher").value;
+  state.session = null;
+  stopTutorTimer();
+  await bootstrap(true);
+  const activeTab = document.querySelector(".nav-tab.active")?.dataset.tab || "study";
+  if (activeTab === "study") {
+    setStepperStage(0);
+    showStageView("view-upload");
+  } else {
+    switchTab(activeTab);
+  }
+  toast("已切换当前学生席位", "info");
 }
 
 function updateModeChip() {
@@ -136,26 +200,27 @@ function updateModeChip() {
   if (!state.config) return;
   if (state.config.is_demo_mode) {
     chip.classList.remove("live");
-    text.textContent = "演示模式（点此配置 API Key）";
+    text.textContent = "演示模式（点此填 Key）";
   } else {
     chip.classList.add("live");
-    text.textContent = `已接入 ${state.config.text_model}`;
+    const tutorModel = state.config.slots?.tutor?.model || "已接入模型";
+    text.textContent = `三插槽在线 · ${tutorModel}`;
   }
 }
 
 function updateAnalyticsBadges(analytics) {
   if (!analytics) return;
-  document.getElementById("nav-mistake-count").textContent = analytics.total_mistakes || 0;
+  document.getElementById("topbar-quota-pill").textContent =
+    `本月额度 ${analytics.monthly_used || 0}/${analytics.monthly_quota || 150}`;
 
   const dueBadge = document.getElementById("nav-due-count");
   const dueBanner = document.getElementById("due-banner");
   const dueMsg = document.getElementById("due-banner-msg");
-
   if (analytics.due_count > 0) {
     dueBadge.textContent = analytics.due_count;
     dueBadge.classList.remove("hidden");
     dueBanner.classList.remove("hidden");
-    dueMsg.textContent = `复习提醒：当前日期 ${analytics.effective_date}，你有 ${analytics.due_count} 道历史错题已到期，建议立即复习巩固、查漏补缺！`;
+    dueMsg.textContent = `到期复习提醒（${analytics.effective_date}）：当前有 ${analytics.due_count} 道错题已到间隔复习节点，可立即在线重做或导出周末 A4 巩固卷！`;
   } else {
     dueBadge.classList.add("hidden");
     dueBanner.classList.add("hidden");
@@ -163,30 +228,24 @@ function updateAnalyticsBadges(analytics) {
 }
 
 function switchTab(tabName) {
-  document.querySelectorAll(".nav-tab").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabName);
-  });
-  document.querySelectorAll(".tab-panel").forEach((panel) => {
-    panel.classList.toggle("active", panel.id === `tab-${tabName}`);
-  });
-  if (tabName === "mistakes") {
-    loadMistakes();
-  } else if (tabName === "review") {
-    loadReviewCenter();
-  }
+  document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  if (tabName === "review") loadQuestionsAndReview();
+  else if (tabName === "parent") loadParentTab();
+  else if (tabName === "teacher") loadTeacherBoard();
 }
 
-// ==========================================
-// TAB 1: 拍照传题 & 7 步学习状态机
-// ==========================================
+// =========================================================
+// TAB 1：拍照框选裁题（Canvas）+ 五阶段状态机
+// =========================================================
 
-function initUploadHandlers() {
+function initUploadAndCropHandlers() {
   const fileInput = document.getElementById("file-input");
   const zone = document.getElementById("upload-zone");
 
   fileInput.addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
-    if (file) uploadImageFile(file);
+    const f = e.target.files?.[0];
+    if (f) openCropperForFile(f);
     fileInput.value = "";
   });
 
@@ -198,36 +257,236 @@ function initUploadHandlers() {
   zone.addEventListener("drop", (e) => {
     e.preventDefault();
     zone.classList.remove("dragover");
-    const file = e.dataTransfer.files?.[0];
-    if (file) uploadImageFile(file);
+    const f = e.dataTransfer.files?.[0];
+    if (f) openCropperForFile(f);
   });
 
-  // 支持 Ctrl+V 直接粘贴数学题截图
   window.addEventListener("paste", (e) => {
     const studyActive = document.getElementById("tab-study").classList.contains("active");
     const uploadVisible = !document.getElementById("view-upload").classList.contains("hidden");
     if (!studyActive || !uploadVisible) return;
-    const items = e.clipboardData?.items || [];
-    for (const item of items) {
+    for (const item of e.clipboardData?.items || []) {
       if (item.type.startsWith("image/")) {
-        const file = item.getAsFile();
-        if (file) {
-          toast("检测到剪贴板题目截图，正在识别...", "info");
-          uploadImageFile(file);
+        const f = item.getAsFile();
+        if (f) {
+          toast("已读取剪贴板截图，请框选单道题！", "info");
+          openCropperForFile(f);
           break;
         }
       }
     }
   });
 
-  // 启发对话回车发送
-  const tutorInput = document.getElementById("tutor-input");
-  tutorInput.addEventListener("keydown", (e) => {
+  // Canvas 框选拖拽事件（兼容桌面鼠标 + 手机触屏）
+  const canvas = document.getElementById("crop-canvas");
+  const getPt = (evt) => {
+    const rect = canvas.getBoundingClientRect();
+    const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+    const clientY = evt.touches ? evt.touches[0].clientY : evt.clientY;
+    return {
+      x: Math.max(0, Math.min(canvas.width, ((clientX - rect.left) / rect.width) * canvas.width)),
+      y: Math.max(0, Math.min(canvas.height, ((clientY - rect.top) / rect.height) * canvas.height)),
+    };
+  };
+  const onDown = (e) => {
+    if (!state.crop.image) return;
+    e.preventDefault();
+    const p = getPt(e);
+    state.crop.dragging = true;
+    state.crop.startX = p.x;
+    state.crop.startY = p.y;
+    state.crop.rect = { x: p.x, y: p.y, w: 0, h: 0 };
+    drawCropCanvas();
+  };
+  const onMove = (e) => {
+    if (!state.crop.dragging) return;
+    e.preventDefault();
+    const p = getPt(e);
+    state.crop.rect = {
+      x: Math.min(state.crop.startX, p.x),
+      y: Math.min(state.crop.startY, p.y),
+      w: Math.abs(p.x - state.crop.startX),
+      h: Math.abs(p.y - state.crop.startY),
+    };
+    drawCropCanvas();
+  };
+  const onUp = () => {
+    if (!state.crop.dragging) return;
+    state.crop.dragging = false;
+    if (!state.crop.rect || state.crop.rect.w < 24 || state.crop.rect.h < 24) {
+      selectFullCrop();
+    } else {
+      updateCropHint();
+    }
+  };
+  canvas.addEventListener("mousedown", onDown);
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+  canvas.addEventListener("touchstart", onDown, { passive: false });
+  canvas.addEventListener("touchmove", onMove, { passive: false });
+  canvas.addEventListener("touchend", onUp);
+
+  document.getElementById("tutor-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendTutorMessage(false);
     }
   });
+}
+
+function openCropperForFile(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      state.crop.image = img;
+      state.crop.rotation = 0;
+      setStepperStage(0);
+      showStageView("view-crop");
+      layoutCropCanvas();
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function layoutCropCanvas() {
+  const img = state.crop.image;
+  if (!img) return;
+  const canvas = document.getElementById("crop-canvas");
+  const rotated = state.crop.rotation % 180 !== 0;
+  const srcW = rotated ? img.height : img.width;
+  const srcH = rotated ? img.width : img.height;
+  const maxDim = 960;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  canvas.width = Math.round(srcW * scale);
+  canvas.height = Math.round(srcH * scale);
+  // 默认框选中心 84% 区域，引导用户直接拖动微调
+  state.crop.rect = {
+    x: Math.round(canvas.width * 0.08),
+    y: Math.round(canvas.height * 0.08),
+    w: Math.round(canvas.width * 0.84),
+    h: Math.round(canvas.height * 0.84),
+  };
+  drawCropCanvas();
+  updateCropHint();
+}
+
+function drawCropCanvas() {
+  const canvas = document.getElementById("crop-canvas");
+  const ctx = canvas.getContext("2d");
+  const img = state.crop.image;
+  if (!img) return;
+
+  ctx.save();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((state.crop.rotation * Math.PI) / 180);
+  const rotated = state.crop.rotation % 180 !== 0;
+  const drawW = rotated ? canvas.height : canvas.width;
+  const drawH = rotated ? canvas.width : canvas.height;
+  ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+  ctx.restore();
+
+  const r = state.crop.rect;
+  if (r && r.w > 4 && r.h > 4) {
+    ctx.save();
+    ctx.fillStyle = "rgba(15, 23, 42, 0.52)";
+    ctx.fillRect(0, 0, canvas.width, r.y);
+    ctx.fillRect(0, r.y + r.h, canvas.width, canvas.height - (r.y + r.h));
+    ctx.fillRect(0, r.y, r.x, r.h);
+    ctx.fillRect(r.x + r.w, r.y, canvas.width - (r.x + r.w), r.h);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.restore();
+  }
+}
+
+function updateCropHint() {
+  const r = state.crop.rect;
+  if (!r) return;
+  document.getElementById("crop-size-hint").textContent =
+    `已框选区域：${Math.round(r.w)} × ${Math.round(r.h)} px（如需重选，直接在图上重新拖拽拉框即可）`;
+}
+
+function rotateCropImage() {
+  state.crop.rotation = (state.crop.rotation + 90) % 360;
+  layoutCropCanvas();
+}
+
+function selectFullCrop() {
+  const canvas = document.getElementById("crop-canvas");
+  state.crop.rect = { x: 0, y: 0, w: canvas.width, h: canvas.height };
+  drawCropCanvas();
+  updateCropHint();
+}
+
+function cancelCrop() {
+  state.crop.image = null;
+  showStageView("view-upload");
+}
+
+function submitCroppedImage() {
+  const img = state.crop.image;
+  const r = state.crop.rect;
+  if (!img || !r || r.w < 10 || r.h < 10) return toast("请先框选一道题的区域", "error");
+
+  // 从原图按旋转与裁剪框导出高清单道题图像
+  const dispCanvas = document.getElementById("crop-canvas");
+  const rotated = state.crop.rotation % 180 !== 0;
+  const fullW = rotated ? img.height : img.width;
+  const fullH = rotated ? img.width : img.height;
+  const ratioX = fullW / dispCanvas.width;
+  const ratioY = fullH / dispCanvas.height;
+
+  const fullCanvas = document.createElement("canvas");
+  fullCanvas.width = fullW;
+  fullCanvas.height = fullH;
+  const fctx = fullCanvas.getContext("2d");
+  fctx.translate(fullW / 2, fullH / 2);
+  fctx.rotate((state.crop.rotation * Math.PI) / 180);
+  fctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+  const cropW = Math.max(20, Math.round(r.w * ratioX));
+  const cropH = Math.max(20, Math.round(r.h * ratioY));
+  // 限制最大边 1600px，兼顾清晰度与上传速度
+  const outScale = Math.min(1, 1600 / Math.max(cropW, cropH));
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = Math.round(cropW * outScale);
+  outCanvas.height = Math.round(cropH * outScale);
+  outCanvas.getContext("2d").drawImage(
+    fullCanvas,
+    Math.round(r.x * ratioX),
+    Math.round(r.y * ratioY),
+    cropW,
+    cropH,
+    0,
+    0,
+    outCanvas.width,
+    outCanvas.height
+  );
+
+  outCanvas.toBlob(
+    async (blob) => {
+      if (!blob) return toast("裁剪导出失败，请重试", "error");
+      showLoading("阶段 0 轻量预审：1~2 秒提字、判图与难度分级...");
+      try {
+        const form = new FormData();
+        form.append("file", blob, "cropped_problem.jpg");
+        form.append("student_id", state.activeStudentId);
+        const data = await api("/api/sessions/upload", { method: "POST", body: form });
+        state.session = data.session;
+        renderConfirmStage(data.session, data.precheck?.note || "", Boolean(data.precheck?.is_demo_fallback));
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        hideLoading();
+      }
+    },
+    "image/jpeg",
+    0.9
+  );
 }
 
 function renderSampleProblems(samples) {
@@ -240,7 +499,7 @@ function renderSampleProblems(samples) {
       <div class="sample-title">${escapeHtml(item.title)}</div>
       <div class="sample-text">${renderMarkdownWithMath(item.text)}</div>
     `;
-    div.onclick = () => startWithProblemText(item.text);
+    div.onclick = () => startWithProblemText(item.text, item.difficulty || 2);
     list.appendChild(div);
     typesetMath(div);
   });
@@ -249,27 +508,23 @@ function renderSampleProblems(samples) {
 function renderRecentSessions(sessions) {
   const box = document.getElementById("recent-sessions-box");
   const list = document.getElementById("recent-sessions-list");
-  if (!sessions || sessions.length === 0) {
+  if (!sessions || !sessions.length) {
     box.classList.add("hidden");
     return;
   }
   box.classList.remove("hidden");
-  const stageLabels = {
+  const labels = {
     CONFIRM_PROBLEM: "待核对题干",
-    HEURISTIC_TUTOR: "启发讲解中",
-    KNOWLEDGE_EXPAND: "知识点拓展",
-    VARIANT_PRACTICE: "变式闯关中",
-    COMPLETED: "已完成归档",
+    HEURISTIC_TUTOR: "分步启发中",
+    VARIANT_PRACTICE: "1道微变式验收",
+    COMPLETED: "已归档",
   };
   list.innerHTML = "";
   sessions.slice(0, 5).forEach((s) => {
     const item = document.createElement("div");
     item.className = "recent-item";
-    const snippet = (s.problem_text || "").replace(/\$/g, "").slice(0, 36);
-    item.innerHTML = `
-      <span>${escapeHtml(snippet)}${snippet.length >= 36 ? "..." : ""}</span>
-      <span class="tag">${stageLabels[s.stage] || s.stage}</span>
-    `;
+    const snippet = (s.problem_text || "").replace(/\$/g, "").slice(0, 34);
+    item.innerHTML = `<span>${escapeHtml(snippet)}${snippet.length >= 34 ? "..." : ""}</span><span class="tag">${labels[s.stage] || s.stage}</span>`;
     item.onclick = () => resumeSession(s.id);
     list.appendChild(item);
   });
@@ -287,50 +542,34 @@ function setStepperStage(stepNum) {
 function showStageView(viewId) {
   document.querySelectorAll(".stage-view").forEach((v) => v.classList.add("hidden"));
   document.getElementById(viewId).classList.remove("hidden");
-  document.getElementById("btn-new-session").style.display =
-    viewId === "view-upload" ? "none" : "inline-flex";
+  document.getElementById("btn-new-session").style.display = viewId === "view-upload" ? "none" : "inline-flex";
 }
 
 function resetToNewProblem() {
+  stopTutorTimer();
   state.session = null;
-  state.readyForExpand = false;
-  state.archivedMistake = null;
-  setStepperStage(1);
+  state.archivedQuestion = null;
+  setStepperStage(0);
   showStageView("view-upload");
-  bootstrap();
-}
-
-async function uploadImageFile(file) {
-  showLoading("多模态视觉模型正在识别题目公式与图形...");
-  try {
-    const form = new FormData();
-    form.append("file", file);
-    const data = await api("/api/sessions/upload", { method: "POST", body: form });
-    state.session = data.session;
-    renderConfirmStage(data.session, data.ocr?.confidence_note || "", Boolean(data.ocr?.is_demo_fallback));
-  } catch (err) {
-    toast(err.message, "error");
-  } finally {
-    hideLoading();
-  }
+  bootstrap(true);
 }
 
 async function startFromTextInput() {
   const txt = document.getElementById("manual-problem-input").value.trim();
-  if (!txt) return toast("请先输入数学题目，或直接拍照上传", "error");
-  await startWithProblemText(txt);
+  if (!txt) return toast("请先输入题干，或拍照上传", "error");
+  await startWithProblemText(txt, 2);
 }
 
-async function startWithProblemText(text) {
+async function startWithProblemText(text, difficulty = 2) {
   showLoading("正在创建伴学会话...");
   try {
     const data = await api("/api/sessions/text", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ problem_text: text }),
+      body: JSON.stringify({ student_id: state.activeStudentId, problem_text: text, difficulty }),
     });
     state.session = data.session;
-    renderConfirmStage(data.session, "");
+    renderConfirmStage(data.session, data.session.precheck_note || "", false);
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -339,12 +578,12 @@ async function startWithProblemText(text) {
 }
 
 async function resumeSession(sessionId) {
-  showLoading("正在恢复学习进度...");
+  showLoading("正在恢复伴学进度...");
   try {
     const data = await api(`/api/sessions/${sessionId}`);
     state.session = data.session;
-    state.archivedMistake = data.mistake;
-    syncViewWithSession(data.session, data.mistake);
+    state.archivedQuestion = data.question;
+    syncViewWithSession(data.session, data.question);
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -352,45 +591,44 @@ async function resumeSession(sessionId) {
   }
 }
 
-function syncViewWithSession(session, mistake = null) {
+function syncViewWithSession(session, question = null) {
   switch (session.stage) {
     case "CONFIRM_PROBLEM":
-      renderConfirmStage(session, "");
+      renderConfirmStage(session, session.precheck_note || "", false);
       break;
     case "HEURISTIC_TUTOR":
-      state.readyForExpand = session.heuristic_round >= 2;
       renderTutorStage(session);
       break;
-    case "KNOWLEDGE_EXPAND":
-      renderExpandStage(session);
-      break;
     case "VARIANT_PRACTICE":
-      renderVariantsStage(session);
+      renderVariantStage(session);
       break;
     case "COMPLETED":
-      renderSummaryStage(session, mistake);
+      renderSummaryStage(session, question);
       break;
     default:
       resetToNewProblem();
   }
 }
 
-function renderConfirmStage(session, ocrNote, isDemoFallback = false) {
+// ---------- 阶段 1：识图二次确认 ----------
+
+function renderConfirmStage(session, note, isDemoFallback) {
+  stopTutorTimer();
   setStepperStage(1);
   showStageView("view-confirm");
 
   const noteEl = document.getElementById("confirm-ocr-note");
-  if (ocrNote) {
+  if (note) {
     if (isDemoFallback) {
       noteEl.style.background = "#fffbeb";
       noteEl.style.borderColor = "#f59e0b";
       noteEl.style.color = "#92400e";
-      noteEl.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"><span>${escapeHtml(ocrNote)}</span><button class="btn btn-amber btn-sm" onclick="openSettingsModal()">⚙️ 立即填入 API Key</button></div>`;
+      noteEl.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><span>${escapeHtml(note)}</span><button class="btn btn-amber btn-sm" onclick="openSettingsModal()">⚙️ 填入 API Key</button></div>`;
     } else {
       noteEl.style.background = "";
       noteEl.style.borderColor = "";
       noteEl.style.color = "";
-      noteEl.textContent = `📷 识题说明：${ocrNote}`;
+      noteEl.textContent = `📷 阶段 0 预审提示：${note}`;
     }
     noteEl.classList.remove("hidden");
   } else {
@@ -406,36 +644,32 @@ function renderConfirmStage(session, ocrNote, isDemoFallback = false) {
   }
 
   document.getElementById("confirm-problem-text").value = session.problem_text || "";
-  document.getElementById("confirm-geometry-desc").value = session.geometry_desc || "";
-  document.getElementById("confirm-stuck-note").value = session.student_stuck_note || "";
+  document.getElementById("confirm-has-diagram").value = session.has_diagram ? "true" : "false";
+  document.getElementById("confirm-difficulty").value = String(session.difficulty || 2);
+  document.getElementById("confirm-stuck-note").value = "";
   renderConfirmPreview();
 }
 
 function renderConfirmPreview() {
-  const txt = document.getElementById("confirm-problem-text").value;
-  setRichHtml(document.getElementById("confirm-math-preview"), txt);
+  setRichHtml(document.getElementById("confirm-math-preview"), document.getElementById("confirm-problem-text").value);
 }
 
 async function confirmProblemAndStart() {
   if (!state.session) return;
-  const problemText = document.getElementById("confirm-problem-text").value.trim();
-  const geometryDesc = document.getElementById("confirm-geometry-desc").value.trim();
-  const stuckNote = document.getElementById("confirm-stuck-note").value.trim();
-  if (!problemText) return toast("题干不能为空", "error");
+  const problem_text = document.getElementById("confirm-problem-text").value.trim();
+  const has_diagram = document.getElementById("confirm-has-diagram").value === "true";
+  const difficulty = Number(document.getElementById("confirm-difficulty").value || 2);
+  const student_stuck_note = document.getElementById("confirm-stuck-note").value.trim();
+  if (!problem_text) return toast("题干不能为空", "error");
 
-  showLoading("AI 数学老师正在准备第一步启发引导...");
+  showLoading(has_diagram ? "阶段 1：原图+题干联合送入多模态旗舰生成隐藏解题蓝图..." : "阶段 1：纯文本推演 + SymPy 验算生成隐藏蓝图...");
   try {
     const data = await api(`/api/sessions/${state.session.id}/confirm`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        problem_text: problemText,
-        geometry_desc: geometryDesc,
-        student_stuck_note: stuckNote,
-      }),
+      body: JSON.stringify({ problem_text, has_diagram, difficulty, student_stuck_note }),
     });
     state.session = data.session;
-    state.readyForExpand = false;
     renderTutorStage(data.session);
   } catch (err) {
     toast(err.message, "error");
@@ -444,14 +678,58 @@ async function confirmProblemAndStart() {
   }
 }
 
+// ---------- 阶段 2：分步启发循环 ----------
+
+function startTutorTimer(baseElapsedSec) {
+  stopTutorTimer();
+  const startedAt = Date.now() - (baseElapsedSec || 0) * 1000;
+  const tick = () => {
+    const el = document.getElementById("tutor-timer");
+    if (!el) return;
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    el.textContent = `⏱️ ${fmtMMSS(sec)} / 05:00`;
+    el.classList.toggle("overtime", sec > 300);
+  };
+  tick();
+  state.tutorTimerHandle = setInterval(tick, 1000);
+}
+
+function stopTutorTimer() {
+  if (state.tutorTimerHandle) {
+    clearInterval(state.tutorTimerHandle);
+    state.tutorTimerHandle = null;
+  }
+}
+
 function renderTutorStage(session) {
   setStepperStage(2);
   showStageView("view-tutor");
   setRichHtml(document.getElementById("tutor-problem-display"), session.problem_text);
 
+  const total = session.total_steps || 1;
+  const curDisplay = Math.min(total, (session.current_step || 0) + 1);
+  document.getElementById("tutor-step-badge").textContent = session.all_steps_passed
+    ? `✅ 全部 ${total} 步已过关`
+    : `第 ${curDisplay}/${total} 步`;
+  document.getElementById("tutor-goal-badge").textContent = session.all_steps_passed
+    ? "准备进入单道微变式验收"
+    : `目标：${session.current_step_goal || "思考本步关键点"}`;
+  document.getElementById("tutor-route-badge").textContent = ROUTE_LABELS[session.route] || session.route || "蓝图隔离中";
+  document.getElementById("tutor-hint-badge").textContent = `提示梯度 ${session.hint_level || 0}/3`;
+
+  const shieldEl = document.getElementById("tutor-shield-badge");
+  if ((session.leak_blocked_count || 0) > 0) {
+    shieldEl.textContent = `🛡️ 防泄题拦截 ${session.leak_blocked_count} 次`;
+    shieldEl.classList.remove("hidden");
+  } else {
+    shieldEl.classList.add("hidden");
+  }
+
+  startTutorTimer(session.elapsed_seconds || 0);
+
   const box = document.getElementById("tutor-chat-messages");
   box.innerHTML = "";
-  (session.tutor_messages || []).forEach((m) => {
+  (session.messages || []).forEach((m) => {
     const row = document.createElement("div");
     row.className = `msg-row ${m.role}`;
     row.innerHTML = `
@@ -463,28 +741,24 @@ function renderTutorStage(session) {
   });
   box.scrollTop = box.scrollHeight;
 
-  const btnExpand = document.getElementById("btn-go-expand");
-  const hintText = document.getElementById("tutor-unlock-hint");
-  const canProceed = state.readyForExpand || (session.heuristic_round || 0) >= 1;
-  btnExpand.disabled = !canProceed;
-
-  if (state.readyForExpand) {
-    hintText.textContent = "🎉 你已打通本题核心思路！请点击右侧按钮进入知识点与易错点拓展。";
-    btnExpand.classList.add("btn-lg");
-  } else if (canProceed) {
-    hintText.textContent = "💡 你可以继续追问细节，或者现在点击右侧进入知识点与易错点拓展。";
-  } else {
-    hintText.textContent = "💡 请先回答 AI 老师的第一个启发问题，迈出独立思考第一步！";
-  }
+  const btnVar = document.getElementById("btn-go-variant");
+  const hint = document.getElementById("tutor-unlock-hint");
+  const allPassed = Boolean(session.all_steps_passed);
+  btnVar.disabled = !allPassed;
+  document.getElementById("btn-tutor-send").disabled = allPassed;
+  document.getElementById("btn-tutor-hint").disabled = allPassed;
+  hint.textContent = allPassed
+    ? "🎉 太棒了！每一步都被独立裁判验收通过，立即做 1 道同构微变式当场巩固！"
+    : "🔒 蓝图物理隔离中：每步必须经独立裁判判定过关才会推进，绝不提前泄题";
 }
 
 async function sendTutorMessage(requestHint = false) {
   if (!state.session) return;
   const input = document.getElementById("tutor-input");
   const msg = input.value.trim();
-  if (!requestHint && !msg) return toast("请输入你的思考，或点「给点提示」", "error");
+  if (!requestHint && !msg) return toast("写下你对这一步的想法，或点击「升级提示」", "error");
 
-  showLoading(requestHint ? "AI 老师正在为你准备阶梯提示..." : "AI 老师正在点评你的思路...");
+  showLoading(requestHint ? "正在按 3 级梯度投喂本步提示..." : "独立裁判正在验收本步思路...");
   try {
     const data = await api(`/api/sessions/${state.session.id}/tutor`, {
       method: "POST",
@@ -493,8 +767,9 @@ async function sendTutorMessage(requestHint = false) {
     });
     input.value = "";
     state.session = data.session;
-    if (data.ready_for_next_stage) state.readyForExpand = true;
     renderTutorStage(data.session);
+    if (data.judge?.leak_blocked) toast("🛡️ 防泄题机制已拦截！我们一起把思路想出来！", "info");
+    else if (data.all_steps_passed) toast("🎉 全部步骤过关！已解锁 1 道微变式验收！", "success");
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -502,13 +777,15 @@ async function sendTutorMessage(requestHint = false) {
   }
 }
 
-async function goToKnowledgeExpand() {
+// ---------- 阶段 3：严格 1 道同构微变式验收 ----------
+
+async function goToMicroVariant() {
   if (!state.session) return;
-  showLoading("正在梳理关联知识点与高频易错大坑...");
+  showLoading("正在生成 1 道高度同构微变式并用 SymPy 校验有解且数字整洁...");
   try {
-    const data = await api(`/api/sessions/${state.session.id}/expand`, { method: "POST" });
+    const data = await api(`/api/sessions/${state.session.id}/variant`, { method: "POST" });
     state.session = data.session;
-    renderExpandStage(data.session);
+    renderVariantStage(data.session);
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -516,173 +793,92 @@ async function goToKnowledgeExpand() {
   }
 }
 
-function renderExpandStage(session) {
+function renderVariantStage(session) {
   setStepperStage(3);
-  showStageView("view-expand");
-  const exp = session.knowledge_expansion || {};
+  showStageView("view-variant");
+  const v = session.variant || {};
+  document.getElementById("variant-title").textContent = v.title || "单道同构微变式当场验收";
+  setRichHtml(document.getElementById("variant-question-box"), v.question || "");
 
-  document.getElementById("expand-core-point").textContent = exp.core_point || "核心知识点拓展";
+  const ver = v.verification || {};
+  const badge = document.getElementById("variant-verify-badge");
+  badge.className = `verify-badge ${ver.status === "passed" ? "ok" : ""}`;
+  badge.textContent = ver.status === "passed" ? `✓ ${ver.note || "SymPy 验算通过"}` : ver.note || "AI 复核";
 
-  const fillList = (id, items) => {
-    const ul = document.getElementById(id);
-    ul.innerHTML = "";
-    (items || []).forEach((txt) => {
-      const li = document.createElement("li");
-      li.innerHTML = renderMarkdownWithMath(txt);
-      ul.appendChild(li);
-    });
-    typesetMath(ul);
-  };
+  const ansInput = document.getElementById("variant-answer-input");
+  ansInput.value = v.student_answer || "";
+  const passed = v.status === "passed";
+  ansInput.disabled = passed;
+  document.getElementById("btn-variant-submit").disabled = passed;
 
-  fillList("expand-prereq", exp.prerequisite_points);
-  fillList("expand-related", exp.related_points);
-  fillList("expand-pitfalls", exp.pitfalls);
-  setRichHtml(document.getElementById("expand-exam-patterns"), exp.exam_patterns || "");
-}
-
-async function goToVariantPractice() {
-  if (!state.session) return;
-  showLoading("命题引擎正在生成 3 道梯度变式题并用 SymPy 验算...");
-  try {
-    const data = await api(`/api/sessions/${state.session.id}/variants`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ count: 3 }),
-    });
-    state.session = data.session;
-    renderVariantsStage(data.session);
-  } catch (err) {
-    toast(err.message, "error");
-  } finally {
-    hideLoading();
-  }
-}
-
-function renderVariantsStage(session) {
-  setStepperStage(4);
-  showStageView("view-variants");
-
-  const variants = session.variants || [];
-  const passedCount = variants.filter((v) => v.status === "passed").length;
-  const allPassed = variants.length > 0 && passedCount === variants.length;
-
-  document.getElementById("variant-progress-pill").textContent = `已完成 ${passedCount} / ${variants.length} 关`;
-
-  const container = document.getElementById("variants-container");
-  container.innerHTML = "";
-
-  variants.forEach((v, idx) => {
-    const prevPassed = idx === 0 || variants[idx - 1].status === "passed";
-    const locked = !prevPassed && v.status !== "passed";
-
-    const card = document.createElement("div");
-    card.className = `variant-card ${locked ? "locked" : ""} ${v.status === "passed" ? "passed" : ""} ${v.status === "wrong" ? "wrong" : ""}`;
-
-    const ver = v.verification || {};
-    const verClass = ver.status === "passed" ? "ok" : "";
-    const verLabel = ver.status === "passed" ? "✓ SymPy 验算通过" : ver.note || "AI 复核";
-
-    const statusBadge =
-      v.status === "passed"
-        ? `<span class="tag tag-emerald">✅ 已通关</span>`
-        : locked
-        ? `<span class="tag">🔒 完成上一关解锁</span>`
-        : `<span class="tag tag-grade">🔥 待作答</span>`;
-
-    const inputId = `variant-input-${idx}`;
-    card.innerHTML = `
-      <div class="variant-top">
-        <div class="variant-level">${escapeHtml(v.level)}</div>
-        <div style="display:flex; gap:6px; align-items:center;">
-          <span class="verify-badge ${verClass}">${escapeHtml(verLabel)}</span>
-          ${statusBadge}
-        </div>
-      </div>
-      <div class="variant-question math-content">${renderMarkdownWithMath(v.question)}</div>
-      ${
-        locked
-          ? `<div class="muted-sm">先拿下前面一关，这道题会自动解锁！</div>`
-          : `
-            <div class="math-toolbar" style="margin-top:6px;">
-              <button type="button" class="sym-btn" onclick="insertSymbol('${inputId}', '≠')">≠</button>
-              <button type="button" class="sym-btn" onclick="insertSymbol('${inputId}', '≥')">≥</button>
-              <button type="button" class="sym-btn" onclick="insertSymbol('${inputId}', '≤')">≤</button>
-              <button type="button" class="sym-btn" onclick="insertSymbol('${inputId}', '±')">±</button>
-              <button type="button" class="sym-btn" onclick="insertSymbol('${inputId}', '√')">√</button>
-            </div>
-            <div style="display:flex; gap:10px; align-items:flex-start;">
-              <input id="${inputId}" class="input" value="${escapeHtml(v.student_answer || "")}" placeholder="写出你的答案（例如：k < 4 且 k ≠ 2）..." ${
-                v.status === "passed" ? "disabled" : ""
-              } />
-              ${
-                v.status === "passed"
-                  ? ""
-                  : `<button class="btn btn-primary" style="white-space:nowrap;" onclick="submitVariant(${idx})">提交批改</button>`
-              }
-            </div>
-          `
-      }
-      ${
-        v.feedback
-          ? `<div class="variant-feedback ${v.status === "passed" ? "ok" : "err"} math-content">${renderMarkdownWithMath(v.feedback)}</div>`
-          : ""
-      }
-    `;
-    container.appendChild(card);
-    typesetMath(card);
-  });
-
-  const btnSummary = document.getElementById("btn-go-summary");
-  const lockTip = document.getElementById("variant-lock-tip");
-  btnSummary.disabled = !allPassed;
-  if (allPassed) {
-    btnSummary.textContent = "🎉 全部通关！提炼解题套路并自动存入错题库 →";
-    lockTip.textContent = "✅ 太厉害了！3 道变式题全部攻克，马上收官总结并入库！";
+  const fbBox = document.getElementById("variant-feedback-box");
+  if (v.feedback) {
+    fbBox.className = `variant-feedback ${passed ? "ok" : "err"} math-content`;
+    setRichHtml(fbBox, v.feedback);
+    fbBox.classList.remove("hidden");
   } else {
-    btnSummary.textContent = "🔒 全部通关后解锁总结与归档";
-    lockTip.textContent = `🔒 还差 ${variants.length - passedCount} 道变式题未通关，必须全部做对才能进入总结！`;
+    fbBox.classList.add("hidden");
   }
+
+  document.getElementById("btn-go-summary").disabled = !passed;
+  document.getElementById("variant-lock-tip").textContent = passed
+    ? "✅ 微变式已通过！点击右侧按钮生成 ≤150 字母题口诀卡片并自动归档！"
+    : "🔒 单题 5 分钟闭环：只需通过这 1 道同构微变式，支持打字或拍照交卷";
 }
 
-async function submitVariant(idx) {
+async function submitMicroVariantText() {
   if (!state.session) return;
-  const input = document.getElementById(`variant-input-${idx}`);
-  const ans = input.value.trim();
-  if (!ans) return toast("请写出你的答案再提交哦", "error");
-
-  showLoading("正在结合 SymPy 验算器批改你的变式题...");
+  const ans = document.getElementById("variant-answer-input").value.trim();
+  if (!ans) return toast("请输入答案，或点右侧拍照交卷", "error");
+  showLoading("正在结合 SymPy 批改微变式作答...");
   try {
-    const data = await api(`/api/sessions/${state.session.id}/variants/submit`, {
+    const data = await api(`/api/sessions/${state.session.id}/variant/submit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ variant_index: idx, student_answer: ans }),
+      body: JSON.stringify({ student_answer: ans }),
     });
     state.session = data.session;
-    renderVariantsStage(data.session);
-    if (data.is_correct) {
-      toast(data.all_passed ? "🎉 全部变式题通关！已解锁最终总结！" : "✅ 回答正确，已解锁下一关！", "success");
-    } else {
-      toast("还差一点点，看看 AI 老师的纠错提示再订正一次！", "error");
-    }
+    renderVariantStage(data.session);
+    toast(data.is_correct ? "🎯 微变式验收通过！" : "还差一点点，看看提示再改一次！", data.is_correct ? "success" : "error");
   } catch (err) {
     toast(err.message, "error");
   } finally {
     hideLoading();
   }
 }
+
+async function submitMicroVariantPhoto(inputEl) {
+  const file = inputEl.files?.[0];
+  inputEl.value = "";
+  if (!file || !state.session) return;
+  showLoading("正在识别手写作答照片并自动批改...");
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const data = await api(`/api/sessions/${state.session.id}/variant/photo`, { method: "POST", body: form });
+    state.session = data.session;
+    renderVariantStage(data.session);
+    toast(data.is_correct ? "📷 拍照交卷验收通过！" : `已识别作答「${(data.recognized_answer || "").slice(0, 20)}」，再核对一下细节！`, data.is_correct ? "success" : "info");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+// ---------- 阶段 4 & 5：母题套路卡片 + 自动入库 ----------
 
 async function goToSummaryAndArchive() {
   if (!state.session) return;
-  showLoading("正在提炼解题套路、自动打知识点/错因标签并存入错题库...");
+  showLoading("正在提炼 ≤150 字母题卡片并写入 2→7→21 天间隔复习队列...");
   try {
     const data = await api(`/api/sessions/${state.session.id}/summarize`, { method: "POST" });
     state.session = data.session;
-    state.archivedMistake = data.mistake;
-    renderSummaryStage(data.session, data.mistake);
-    toast("已自动归档至个人错题库，并排好到期复习计划！", "success");
-    // 刷新顶部统计徽章
-    const boot = await api("/api/bootstrap");
-    updateAnalyticsBadges(boot.analytics);
+    state.archivedQuestion = data.question;
+    stopTutorTimer();
+    renderSummaryStage(data.session, data.question);
+    toast("已自动归档至个人错题库，并排好 2 天后首次间隔复习！", "success");
+    bootstrap(true);
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -690,307 +886,218 @@ async function goToSummaryAndArchive() {
   }
 }
 
-function renderSummaryStage(session, mistake) {
-  setStepperStage(5);
+function renderSummaryStage(session, question) {
+  stopTutorTimer();
+  setStepperStage(4);
   showStageView("view-summary");
   const s = session.summary || {};
 
-  document.getElementById("summary-pattern-name").textContent = s.pattern_name || "解题套路总结";
-  setRichHtml(document.getElementById("summary-mnemonic"), s.mnemonic || "");
-  setRichHtml(document.getElementById("summary-advice"), s.personal_advice || "");
+  document.getElementById("summary-mother-model").textContent = `口诀：${s.mother_model || question?.mother_model || "抓核心条件，分步验结论"}`;
+  setRichHtml(document.getElementById("summary-card-text"), s.summary_card || question?.summary_card || "");
 
-  const ol = document.getElementById("summary-key-steps");
-  ol.innerHTML = "";
-  (s.key_steps || []).forEach((step) => {
+  const ul = document.getElementById("summary-pitfalls");
+  ul.innerHTML = "";
+  (s.pitfalls || question?.pitfalls || []).forEach((p) => {
     const li = document.createElement("li");
-    li.innerHTML = renderMarkdownWithMath(step);
-    ol.appendChild(li);
+    li.innerHTML = renderMarkdownWithMath(p);
+    ul.appendChild(li);
   });
-  typesetMath(ol);
+  typesetMath(ul);
 
-  const tagsEl = document.getElementById("summary-archive-tags");
-  tagsEl.innerHTML = `
-    <span class="tag tag-grade">${escapeHtml(s.grade || mistake?.grade || "初中")}</span>
-    <span class="tag tag-kp">${escapeHtml(s.chapter || mistake?.chapter || "")} · ${escapeHtml(s.knowledge_point || mistake?.knowledge_point || "")}</span>
-    <span class="tag tag-reason">错因：${escapeHtml(s.error_reason || mistake?.error_reason || "")}</span>
-    <span class="tag">难度：${escapeHtml(s.difficulty || mistake?.difficulty || "中等")}</span>
+  document.getElementById("summary-tags").innerHTML = `
+    <span class="tag tag-grade">${escapeHtml(s.grade || question?.grade || "初中")}</span>
+    <span class="tag tag-kp">${escapeHtml(s.chapter || question?.chapter || "")} · ${escapeHtml(s.knowledge_point || question?.knowledge_point || "")}</span>
+    <span class="tag tag-reason">真实错因：${escapeHtml(s.error_reason_tag || question?.error_reason_tag || "")}</span>
   `;
-
-  const nextDate = mistake?.next_review_at ? mistake.next_review_at.slice(0, 10) : "15 天后";
-  document.getElementById("summary-next-review").textContent = `⏰ 下次自动推送复习日期：${nextDate}（初始掌握度 ${renderStars(mistake?.mastery_level || 1)}）`;
+  const indep = Math.round(Number(s.independent_rate ?? question?.independent_rate ?? 0.8) * 100);
+  document.getElementById("summary-indep-rate").textContent = `🧠 本题独立思考度：${indep}% ｜ 用时 ${fmtMMSS(session.elapsed_seconds)}`;
+  document.getElementById("summary-next-review").textContent =
+    `⏰ 已写入遗忘曲线队列：下次复习日期 ${s.next_review_date || "2 天后"}（阶梯：2天 → 7天 → 21天）`;
 }
 
-async function quickTimeTravelToTestReview() {
-  await simulateTimeTravel(15, false);
+async function quickAdvanceTwoDays() {
+  await simulateTimeTravel(2, false);
   switchTab("review");
 }
 
-// ==========================================
-// TAB 2: 个人错题库与薄弱点诊断
-// ==========================================
+// =========================================================
+// TAB 2：错题库 & 2→7→21 动态复习
+// =========================================================
 
 function populateErrorReasonFilter() {
   const sel = document.getElementById("filter-reason");
-  sel.innerHTML = `<option value="">全部错因</option>`;
+  const prev = sel.value;
+  sel.innerHTML = `<option value="">全部细化错因</option>`;
   state.errorReasonTags.forEach((t) => {
     const opt = document.createElement("option");
     opt.value = t.name;
     opt.textContent = t.name;
     sel.appendChild(opt);
   });
+  sel.value = prev;
 }
 
-let searchTimer = null;
-function debounceLoadMistakes() {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(loadMistakes, 260);
+let qSearchTimer = null;
+function debounceLoadQuestions() {
+  clearTimeout(qSearchTimer);
+  qSearchTimer = setTimeout(loadQuestionsAndReview, 250);
 }
 
-async function loadMistakes() {
+async function loadQuestionsAndReview() {
+  const params = new URLSearchParams({ student_id: state.activeStudentId });
   const grade = document.getElementById("filter-grade").value;
   const reason = document.getElementById("filter-reason").value;
   const search = document.getElementById("filter-search").value.trim();
-
-  const params = new URLSearchParams();
   if (grade) params.set("grade", grade);
   if (reason) params.set("error_reason", reason);
   if (search) params.set("search", search);
 
   try {
-    const data = await api(`/api/mistakes?${params.toString()}`);
-    const a = data.analytics;
+    const [qData, revData] = await Promise.all([
+      api(`/api/questions?${params.toString()}`),
+      api(`/api/reviews/due?student_id=${encodeURIComponent(state.activeStudentId)}`),
+    ]);
+    const a = revData.analytics;
     updateAnalyticsBadges(a);
 
     document.getElementById("stat-total").textContent = a.total_mistakes;
     document.getElementById("stat-due").textContent = a.due_count;
     document.getElementById("stat-mastered").textContent = a.mastered_count;
-
-    // 薄弱知识点
-    const weakEl = document.getElementById("weak-points-list");
-    weakEl.innerHTML = a.weak_points.length
-      ? a.weak_points
-          .map(
-            (w) => `
-          <div class="analytics-row">
-            <span><strong>${escapeHtml(w.knowledge_point)}</strong>（${w.count} 题）</span>
-            <span class="stars" title="平均掌握度 ${w.avg_mastery}/5">${renderStars(Math.round(w.avg_mastery))} ${w.avg_mastery}</span>
-          </div>`
-          )
-          .join("")
-      : `<div class="muted-sm">暂无错题数据，去「拍照伴学」做完一道题就会自动归档到这里！</div>`;
-
-    // 高频错因
-    const reasonEl = document.getElementById("error-reasons-list");
-    reasonEl.innerHTML = a.error_reasons.length
-      ? a.error_reasons
-          .map(
-            (r) => `
-          <div class="analytics-row">
-            <span class="tag tag-reason">${escapeHtml(r.reason)}</span>
-            <strong>${r.count} 次</strong>
-          </div>`
-          )
-          .join("")
-      : `<div class="muted-sm">完成题目学习后，系统会自动分析你的高频丢分原因。</div>`;
-
-    // 错题卡片
-    const grid = document.getElementById("mistakes-list");
-    if (!data.items.length) {
-      grid.innerHTML = `<div class="empty-state">📚 还没有匹配的错题。去「拍照伴学」体验一道示例题，通关后会自动打标收纳进来！</div>`;
-      return;
-    }
-
-    grid.innerHTML = "";
-    data.items.forEach((m) => {
-      const card = document.createElement("div");
-      card.className = `mistake-card ${m.is_due ? "due" : ""}`;
-      card.innerHTML = `
-        <div>
-          <div class="tag-group" style="margin-bottom:8px;">
-            <span class="tag tag-grade">${escapeHtml(m.grade)}</span>
-            <span class="tag tag-kp">${escapeHtml(m.knowledge_point)}</span>
-            <span class="tag tag-reason">${escapeHtml(m.error_reason)}</span>
-            <span class="tag ${m.is_due ? "tag-due" : ""}">${escapeHtml(m.due_label)}</span>
-          </div>
-          <div class="math-content" style="font-size:14px; font-weight:500;">${renderMarkdownWithMath(m.problem_text)}</div>
-          <details>
-            <summary>查看解题套路与易错提醒</summary>
-            <div class="math-content" style="margin-top:8px; font-size:13px; color:#334155;">
-              <div><strong>套路口诀：</strong>${renderMarkdownWithMath(m.solution_template)}</div>
-              ${
-                (m.key_steps || []).length
-                  ? `<ol style="padding-left:18px; margin-top:6px;">${m.key_steps.map((s) => `<li>${renderMarkdownWithMath(s)}</li>`).join("")}</ol>`
-                  : ""
-              }
-            </div>
-          </details>
-        </div>
-
-        <div class="mistake-footer">
-          <div>
-            <span class="stars">${renderStars(m.mastery_level)}</span>
-            <span class="muted-sm" style="margin-left:4px;">已复习 ${m.review_count} 次</span>
-          </div>
-          <div style="display:flex; gap:6px;">
-            <button class="btn btn-primary btn-sm" onclick="jumpAndStartReview('${m.id}', 'original')">原题重做</button>
-            <button class="btn btn-outline btn-sm" onclick="jumpAndStartReview('${m.id}', 'fresh_variant')">新变式测验</button>
-            <button class="btn btn-ghost btn-sm" onclick="deleteMistakeItem('${m.id}')">删除</button>
-          </div>
-        </div>
-      `;
-      grid.appendChild(card);
-      typesetMath(card);
-    });
-  } catch (err) {
-    toast(`加载错题库失败：${err.message}`, "error");
-  }
-}
-
-async function deleteMistakeItem(id) {
-  if (!confirm("确定从个人错题库中删除这道错题吗？")) return;
-  try {
-    await api(`/api/mistakes/${id}`, { method: "DELETE" });
-    toast("已删除错题", "info");
-    loadMistakes();
-  } catch (err) {
-    toast(err.message, "error");
-  }
-}
-
-function jumpAndStartReview(mistakeId, mode) {
-  switchTab("review");
-  startReviewTask(mistakeId, mode);
-}
-
-// ==========================================
-// TAB 3: 定期复习中心（半月/月度自动推送）
-// ==========================================
-
-async function loadReviewCenter() {
-  try {
-    const data = await api("/api/reviews/due");
-    const a = data.analytics;
-    updateAnalyticsBadges(a);
-
+    document.getElementById("stat-quota").textContent = `${a.monthly_used}/${a.monthly_quota}`;
     document.getElementById("review-effective-date").textContent = a.effective_date;
-    const offsetBadge = document.getElementById("review-offset-badge");
+    const off = document.getElementById("review-offset-badge");
     if (a.simulated_day_offset > 0) {
-      offsetBadge.textContent = `时光机已快进 +${a.simulated_day_offset} 天`;
-      offsetBadge.classList.remove("hidden");
+      off.textContent = `时光机 +${a.simulated_day_offset} 天`;
+      off.classList.remove("hidden");
     } else {
-      offsetBadge.classList.add("hidden");
+      off.classList.add("hidden");
     }
 
-    document.getElementById("review-strategy-label").textContent =
-      a.review_strategy === "ebbinghaus"
-        ? "艾宾浩斯遗忘曲线（3→7→15→30天）"
-        : "半月 / 月度复习（15→30→60天）";
-
-    const dueList = document.getElementById("due-mistakes-list");
+    // 到期队列
+    const dueEl = document.getElementById("due-mistakes-list");
     if (!a.due_mistakes.length) {
-      dueList.innerHTML = `
-        <div class="empty-state">
-          🎉 当前日期（${a.effective_date}）暂无到期的错题！<br/>
-          <span class="muted-sm">如果你刚归档了错题，可以点击右上角 <strong>「⏱️ 快进 +15 天」</strong> 立刻模拟半个月后的自动到期推送效果！</span>
-        </div>`;
+      dueEl.innerHTML = `<div class="empty-state">🎉 当前日期（${a.effective_date}）暂无到期错题。可点击右上角 <strong>「+2 天」</strong> 立刻验证遗忘曲线到期调度！</div>`;
     } else {
-      dueList.innerHTML = "";
-      a.due_mistakes.forEach((m) => {
-        const card = document.createElement("div");
-        card.className = "mistake-card due";
-        card.innerHTML = `
-          <div>
-            <div class="tag-group" style="margin-bottom:8px;">
-              <span class="tag tag-due">🔔 ${escapeHtml(m.due_label)}</span>
-              <span class="tag tag-grade">${escapeHtml(m.grade)}</span>
-              <span class="tag tag-kp">${escapeHtml(m.knowledge_point)}</span>
-              <span class="tag tag-reason">${escapeHtml(m.error_reason)}</span>
-            </div>
-            <div class="math-content" style="font-size:14px;">${renderMarkdownWithMath(m.problem_text)}</div>
-          </div>
-          <div class="mistake-footer">
-            <div>
-              <span class="stars">${renderStars(m.mastery_level)}</span>
-              <span class="muted-sm">当前掌握度 ${m.mastery_level}/5</span>
-            </div>
-            <div style="display:flex; gap:6px;">
-              <button class="btn btn-primary btn-sm" onclick="startReviewTask('${m.id}', 'original')">原题重做</button>
-              <button class="btn btn-emerald btn-sm" onclick="startReviewTask('${m.id}', 'fresh_variant')">✨ AI 新变式测验</button>
-            </div>
-          </div>
-        `;
-        dueList.appendChild(card);
-        typesetMath(card);
-      });
+      dueEl.innerHTML = "";
+      a.due_mistakes.forEach((m) => dueEl.appendChild(buildQuestionCard(m, true)));
     }
 
-    // 历史复习记录
-    const logsEl = document.getElementById("review-logs-list");
-    if (!data.logs.length) {
-      logsEl.innerHTML = `<div class="muted-sm">还没有复习记录。完成一次到期复习后，掌握度变化轨迹会记录在这里。</div>`;
+    // 全部错题库
+    const grid = document.getElementById("mistakes-list");
+    if (!qData.items.length) {
+      grid.innerHTML = `<div class="empty-state">📚 暂无错题，去「学生伴学」做完一道示例题就会自动打标入库！</div>`;
     } else {
-      logsEl.innerHTML = data.logs
+      grid.innerHTML = "";
+      qData.items.forEach((m) => grid.appendChild(buildQuestionCard(m, false)));
+    }
+
+    // 复习日志
+    const logsEl = document.getElementById("review-logs-list");
+    if (!revData.logs.length) {
+      logsEl.innerHTML = `<div class="muted-sm">还没有复习记录。完成一次在线或巩固卷核对后，间隔演进记录（2→7→21天）会显示在这里。</div>`;
+    } else {
+      logsEl.innerHTML = revData.logs
         .map(
           (l) => `
-        <div class="log-item">
-          <div style="display:flex; justify-content:space-between; gap:8px; margin-bottom:4px;">
-            <span>${l.is_correct ? "✅ 复习通过" : "❌ 仍需巩固"} · ${l.review_mode === "fresh_variant" ? "新变式测验" : "原题重做"}</span>
-            <span class="muted-sm">${escapeHtml(l.reviewed_at.slice(0, 16).replace("T", " "))} ｜ 掌握度 ${l.old_mastery}★ → ${l.new_mastery}★</span>
-          </div>
-          <div class="muted-sm">作答：${escapeHtml(l.student_answer)}</div>
-        </div>`
+          <div class="log-item">
+            <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+              <span>${l.is_correct ? "✅ 通过" : "❌ 再错（重置2天）"} · ${l.source === "paper" ? "周末纸质巩固卷" : l.mode === "fresh_variant" ? "微变式重测" : "原题重做"}</span>
+              <span class="muted-sm">${escapeHtml((l.reviewed_at || "").slice(0, 16).replace("T", " "))} ｜ 间隔 ${l.old_interval}天→${l.new_interval}天 ｜ ${l.old_mastery}★→${l.new_mastery}★</span>
+            </div>
+          </div>`
         )
         .join("");
     }
   } catch (err) {
-    toast(`加载复习中心失败：${err.message}`, "error");
+    toast(`加载失败：${err.message}`, "error");
+  }
+}
+
+function buildQuestionCard(m, isDueView) {
+  const card = document.createElement("div");
+  card.className = `mistake-card ${m.is_due ? "due" : ""}`;
+  const statusTag = m.schedule_status === "exported_pdf" ? `<span class="tag tag-kp">📄 已入周末卷</span>` : "";
+  card.innerHTML = `
+    <div>
+      <div class="tag-group" style="margin-bottom:8px;">
+        <span class="tag ${m.is_due ? "tag-due" : ""}">${escapeHtml(m.due_label)}</span>
+        <span class="tag tag-grade">${escapeHtml(m.grade || "初中")}</span>
+        <span class="tag tag-kp">${escapeHtml(m.knowledge_point || "")}</span>
+        <span class="tag tag-reason">${escapeHtml(m.error_reason_tag || "")}</span>
+        ${statusTag}
+      </div>
+      <div class="math-content" style="font-size:14px; font-weight:500;">${renderMarkdownWithMath(m.confirmed_text)}</div>
+      <details>
+        <summary>查看母题口诀卡片（间隔 ${m.interval_days || 2} 天 · 已复习 ${m.review_count || 0} 次）</summary>
+        <div class="math-content" style="margin-top:6px; font-size:13px; color:#334155;">${renderMarkdownWithMath(m.summary_card || m.mother_model || "")}</div>
+      </details>
+    </div>
+    <div class="mistake-footer">
+      <div>
+        <span class="stars">${renderStars(m.mastery_level)}</span>
+        <span class="muted-sm">下次：${escapeHtml(m.next_review_date || "-")}</span>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="btn btn-primary btn-sm" onclick="startReviewTask('${m.id}', 'original')">原题重做</button>
+        <button class="btn btn-outline btn-sm" onclick="startReviewTask('${m.id}', 'fresh_variant')">微变式</button>
+        ${
+          isDueView
+            ? `<button class="btn btn-emerald btn-sm" onclick="markPaperCheckoff('${m.id}', true)" title="周末纸质巩固卷做对了">卷面✓</button>
+               <button class="btn btn-amber btn-sm" onclick="markPaperCheckoff('${m.id}', false)" title="周末纸质巩固卷又错了，重置2天">卷面✕</button>`
+            : `<button class="btn btn-ghost btn-sm" onclick="deleteQuestionItem('${m.id}')">删除</button>`
+        }
+      </div>
+    </div>
+  `;
+  typesetMath(card);
+  return card;
+}
+
+async function deleteQuestionItem(id) {
+  if (!confirm("确定删除这道错题吗？")) return;
+  try {
+    await api(`/api/questions/${id}`, { method: "DELETE" });
+    toast("已删除错题", "info");
+    loadQuestionsAndReview();
+  } catch (err) {
+    toast(err.message, "error");
   }
 }
 
 async function simulateTimeTravel(addDays, reset) {
   try {
-    const data = await api("/api/reviews/simulate-time", {
+    const data = await api(`/api/reviews/simulate-time?student_id=${encodeURIComponent(state.activeStudentId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ add_days: addDays, reset }),
     });
     updateAnalyticsBadges(data.analytics);
-    await loadReviewCenter();
-    if (reset) {
-      toast("已恢复为真实今天日期", "info");
-    } else {
-      toast(
-        `⏱️ 已模拟快进 +${addDays} 天！当前到期应复习错题：${data.analytics.due_count} 道`,
-        data.analytics.due_count > 0 ? "success" : "info"
-      );
-    }
+    if (document.getElementById("tab-review").classList.contains("active")) loadQuestionsAndReview();
+    toast(
+      reset ? "已重置为真实今天" : `⏱️ 已快进 +${addDays} 天，当前到期复习 ${data.analytics.due_count} 道`,
+      data.analytics.due_count > 0 ? "success" : "info"
+    );
   } catch (err) {
     toast(err.message, "error");
   }
 }
 
-async function startReviewTask(mistakeId, mode) {
-  showLoading(mode === "fresh_variant" ? "AI 正在围绕该错题考点现场命制一道新变式题..." : "正在加载原题复习任务...");
+async function startReviewTask(questionId, mode) {
+  showLoading(mode === "fresh_variant" ? "正在生成同构微变式复习题..." : "正在加载原题...");
   try {
-    const task = await api(`/api/reviews/${mistakeId}/task`, {
+    const task = await api(`/api/reviews/${questionId}/task`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode }),
     });
     state.activeReview = task;
-
     const card = document.getElementById("active-review-card");
     card.classList.remove("hidden");
-    document.getElementById("review-mode-tag").textContent =
-      mode === "fresh_variant" ? "✨ AI 现场新变式测验" : "📝 历史错题原题重做";
-    document.getElementById("review-card-kp").textContent = "到期错题专项查漏补缺";
+    document.getElementById("review-mode-tag").textContent = mode === "fresh_variant" ? "✨ 微变式复习" : "📝 原题重做";
     setRichHtml(document.getElementById("review-question-display"), task.question_text);
-    setRichHtml(document.getElementById("review-hint-box"), `💡 复习提示：${task.hint}`);
-
+    setRichHtml(document.getElementById("review-hint-box"), `💡 提示：${task.hint}`);
     document.getElementById("review-answer-input").value = "";
-    const resBox = document.getElementById("review-result-box");
-    resBox.classList.add("hidden");
-    resBox.innerHTML = "";
+    document.getElementById("review-result-box").classList.add("hidden");
     card.scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (err) {
     toast(err.message, "error");
@@ -1007,11 +1114,10 @@ function closeActiveReview() {
 async function submitReviewAnswer() {
   if (!state.activeReview) return;
   const ans = document.getElementById("review-answer-input").value.trim();
-  if (!ans) return toast("请输入你的复习答案", "error");
-
-  showLoading("正在批改复习作答并动态调整掌握度与下轮复习时间...");
+  if (!ans) return toast("请输入复习作答", "error");
+  showLoading("正在批改并更新 2→7→21 间隔调度...");
   try {
-    const res = await api(`/api/reviews/${state.activeReview.mistake_id}/submit`, {
+    const res = await api(`/api/reviews/${state.activeReview.question_id}/submit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1021,26 +1127,18 @@ async function submitReviewAnswer() {
         expected_answer: state.activeReview.expected_answer || "",
       }),
     });
-
     const box = document.getElementById("review-result-box");
     box.className = `variant-feedback ${res.is_correct ? "ok" : "err"}`;
     box.innerHTML = `
-      <div style="font-weight:700; margin-bottom:6px;">
-        ${res.is_correct ? "🎉 复习通过！掌握度提升" : "📌 本次尚未完全过关，已安排短期回炉巩固"}
-        （${renderStars(res.old_mastery)} → ${renderStars(res.new_mastery)} ｜ 下次复习：${res.next_interval_days} 天后，即 ${res.next_review_at.slice(0, 10)}）
+      <div style="font-weight:700; margin-bottom:4px;">
+        ${res.is_correct ? "🎉 复习通过！间隔升级" : "📌 仍需巩固！间隔已重置为 2 天"}
+        （${res.old_interval}天 → ${res.next_interval_days}天，下次 ${res.next_review_date} ｜ ${renderStars(res.new_mastery)}）
       </div>
       <div class="math-content">${renderMarkdownWithMath(res.feedback)}</div>
-      ${
-        res.reference_solution
-          ? `<div class="math-content" style="margin-top:8px; padding-top:8px; border-top:1px dashed currentColor;"><strong>参考解析：</strong>${renderMarkdownWithMath(res.reference_solution)}</div>`
-          : ""
-      }
     `;
     box.classList.remove("hidden");
     typesetMath(box);
-
-    toast(res.is_correct ? "掌握度已升级！" : "已为你安排近期强化复习", res.is_correct ? "success" : "info");
-    await loadReviewCenter();
+    await loadQuestionsAndReview();
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -1048,9 +1146,333 @@ async function submitReviewAnswer() {
   }
 }
 
-// ==========================================
-// 模型与复习设置弹窗
-// ==========================================
+async function markPaperCheckoff(questionId, isCorrect) {
+  try {
+    const res = await api(`/api/reviews/${questionId}/submit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "paper", manual_result: isCorrect }),
+    });
+    toast(
+      isCorrect
+        ? `✅ 已登记卷面做对，间隔升级至 ${res.next_interval_days} 天后（${res.next_review_date}）`
+        : `📌 已登记卷面再错，间隔已重置为 2 天后回炉！`,
+      isCorrect ? "success" : "info"
+    );
+    loadQuestionsAndReview();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// =========================================================
+// TAB 3：家长端（周报 + 每周专属 A4 巩固卷 PDF + 主动提醒 + 月度诊断）
+// =========================================================
+
+async function loadParentTab() {
+  try {
+    const [report, preview] = await Promise.all([
+      api(`/api/parent/${encodeURIComponent(state.activeStudentId)}/weekly-report`),
+      api(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/preview`),
+    ]);
+
+    const brand = report.teacher?.brand_title || `${report.teacher?.name || "老师"}专属 · 初中数学本周突破卷`;
+    document.getElementById("parent-paper-title").textContent = `《${brand}》`;
+    document.getElementById("parent-paper-desc").textContent =
+      `已为 ${report.student.name}（${report.student.grade}）智能抽取 ${preview.questions.length} 道题（涵盖到期复习 + 本周新错题，周期 ${preview.week_label}），附末页独立解析与母题口诀。`;
+
+    document.getElementById("p-stat-week").textContent = `${report.conquered_this_week} 题`;
+    document.getElementById("p-stat-indep").textContent = `${report.independent_rate}%`;
+    document.getElementById("p-stat-mins").textContent = report.avg_minutes_per_problem ? `${report.avg_minutes_per_problem} 分` : "< 5 分";
+    document.getElementById("p-stat-shield").textContent = `${report.leak_blocked_total} 次`;
+
+    // 薄弱知识点柱状图
+    const weakEl = document.getElementById("parent-weak-list");
+    const maxW = Math.max(1, ...(report.weak_knowledge_points || []).map((x) => x.count));
+    weakEl.innerHTML = report.weak_knowledge_points?.length
+      ? report.weak_knowledge_points
+          .map(
+            (w) => `
+          <div class="bar-row">
+            <div class="bar-head"><strong>${escapeHtml(w.knowledge_point)}</strong><span>${w.count} 题</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.round((w.count / maxW) * 100)}%"></div></div>
+          </div>`
+          )
+          .join("")
+      : `<div class="muted-sm">本周暂无薄弱点数据，完成错题伴学后自动生成可视化图表。</div>`;
+
+    // 错因分布
+    const reasonEl = document.getElementById("parent-reason-list");
+    const maxR = Math.max(1, ...(report.error_reasons || []).map((x) => x.count));
+    reasonEl.innerHTML = report.error_reasons?.length
+      ? report.error_reasons
+          .map(
+            (r) => `
+          <div class="bar-row">
+            <div class="bar-head"><span class="tag tag-reason">${escapeHtml(r.reason)}</span><span>${r.count} 次</span></div>
+            <div class="bar-track"><div class="bar-fill amber" style="width:${Math.round((r.count / maxR) * 100)}%"></div></div>
+          </div>`
+          )
+          .join("")
+      : `<div class="muted-sm">暂无错因统计。</div>`;
+
+    // 顽固漏洞清单
+    const stubEl = document.getElementById("parent-stubborn-list");
+    if (!report.stubborn_questions?.length) {
+      stubEl.innerHTML = `<div class="empty-state">🎉 暂无反复出错的顽固漏洞，继续保持！</div>`;
+    } else {
+      stubEl.innerHTML = "";
+      report.stubborn_questions.forEach((q) => {
+        const card = document.createElement("div");
+        card.className = "mistake-card due";
+        card.innerHTML = `
+          <div>
+            <div class="tag-group" style="margin-bottom:6px;">
+              <span class="tag tag-reason">再错 ${q.wrong_count || 0} 次</span>
+              <span class="tag tag-kp">${escapeHtml(q.knowledge_point)}</span>
+              <span class="tag">${escapeHtml(q.error_reason_tag)}</span>
+            </div>
+            <div class="math-content" style="font-size:13.5px;">${renderMarkdownWithMath(q.confirmed_text)}</div>
+          </div>
+          <div class="mistake-footer">
+            <span class="stars">${renderStars(q.mastery_level)}</span>
+            <span class="muted-sm">口诀：${escapeHtml(q.mother_model || "")}</span>
+          </div>
+        `;
+        stubEl.appendChild(card);
+        typesetMath(card);
+      });
+    }
+
+    document.getElementById("parent-wechat-text").value = report.wechat_summary_text || "";
+
+    // 真人月度诊断
+    const diagEl = document.getElementById("parent-diagnoses-list");
+    if (!report.diagnoses?.length) {
+      diagEl.innerHTML = `<div class="muted-sm">老师尚未发布月度真人诊断（可在「老师备课看板」为该学生录制/上传月度语音或文字诊断）。</div>`;
+    } else {
+      diagEl.innerHTML = report.diagnoses
+        .map(
+          (d) => `
+          <div class="diag-card">
+            <div style="display:flex; justify-content:space-between; font-weight:700; margin-bottom:4px;">
+              <span>📅 ${escapeHtml(d.month)} 月度真人诊断</span>
+              <span class="muted-sm">${escapeHtml((d.created_at || "").slice(0, 10))}</span>
+            </div>
+            ${d.content ? `<div>${renderMarkdownWithMath(d.content)}</div>` : ""}
+            ${d.audio_url ? `<audio controls src="${escapeHtml(d.audio_url)}"></audio>` : ""}
+          </div>`
+        )
+        .join("");
+    }
+  } catch (err) {
+    toast(`加载家长周报失败：${err.message}`, "error");
+  }
+}
+
+function openWeeklyPaperPrint() {
+  window.open(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/print?limit=6`, "_blank");
+}
+
+function downloadWeeklyPaperPdf() {
+  window.open(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/pdf?limit=6`, "_blank");
+}
+
+async function copyWechatSummary() {
+  const txt = document.getElementById("parent-wechat-text").value;
+  try {
+    await navigator.clipboard.writeText(txt);
+    toast("已复制家长微信周报文案！", "success");
+  } catch (_) {
+    document.getElementById("parent-wechat-text").select();
+    document.execCommand("copy");
+    toast("已复制家长微信周报文案！", "success");
+  }
+}
+
+async function pushParentReminder() {
+  showLoading("正在推送到期复习提醒...");
+  try {
+    const res = await api(`/api/parent/${encodeURIComponent(state.activeStudentId)}/remind`, { method: "POST" });
+    toast(res.message, res.pushed ? "success" : "info");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+// =========================================================
+// TAB 4：老师 3 分钟课前备课看板 + 贴牌抬头 + 学生席位管理
+// =========================================================
+
+async function loadTeacherBoard() {
+  try {
+    const data = await api("/api/teacher/board");
+    state.teacher = data.teacher;
+    document.getElementById("t-name").value = data.teacher.name || "";
+    document.getElementById("t-brand-title").value = data.teacher.brand_title || "";
+    document.getElementById("teacher-total-cost").textContent =
+      `本月预估总 API 成本：¥${Number(data.total_estimated_cost_rmb || 0).toFixed(2)}（${data.student_count} 个学生席位）`;
+
+    // 默认席位到期日设为 31 天后
+    const expInput = document.getElementById("new-stu-expire");
+    if (!expInput.value) {
+      const d = new Date(Date.now() + 31 * 86400000);
+      expInput.value = d.toISOString().slice(0, 10);
+    }
+
+    const board = document.getElementById("teacher-students-board");
+    board.innerHTML = "";
+    data.students.forEach((item) => {
+      const s = item.student;
+      const card = document.createElement("div");
+      card.className = "prep-student-card";
+      const kpHtml = item.top3_knowledge_points.length
+        ? item.top3_knowledge_points
+            .map((k, i) => `<span class="tag tag-kp">#${i + 1} ${escapeHtml(k.knowledge_point)} (${k.count})</span>`)
+            .join(" ")
+        : `<span class="muted-sm">本周暂无卡壳记录</span>`;
+
+      const stubHtml = item.top3_stubborn.length
+        ? item.top3_stubborn
+            .map(
+              (q, i) => `
+              <div class="stubborn-mini">
+                <div><strong>${i + 1}. [${escapeHtml(q.error_reason_tag)}]</strong> ${renderStars(q.mastery_level)} (再错 ${q.wrong_count || 0} 次)</div>
+                <div class="math-content">${renderMarkdownWithMath((q.confirmed_text || "").slice(0, 90))}</div>
+              </div>`
+            )
+            .join("")
+        : `<div class="muted-sm">暂无错题，学生完成伴学后自动汇总至此。</div>`;
+
+      card.innerHTML = `
+        <div class="prep-header">
+          <div>
+            <strong style="font-size:16px;">${escapeHtml(s.name)}</strong>
+            <span class="tag tag-grade">${escapeHtml(s.grade)}</span>
+            <div class="muted-sm">有效期至 ${escapeHtml((s.expire_at || "长期").slice(0, 10))} ｜ 本月预估 API 成本 ¥${Number(item.estimated_cost_rmb || 0).toFixed(2)}</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn btn-outline btn-sm" onclick="switchToStudentFromBoard('${s.id}')">切换视角</button>
+            <button class="btn btn-primary btn-sm" onclick="openDiagnosisModal('${s.id}', '${escapeHtml(s.name)}')">🎙️ 发月度诊断</button>
+            <a class="btn btn-emerald btn-sm" href="/api/papers/${s.id}/weekly/print" target="_blank" style="text-decoration:none;">📄 本周卷</a>
+          </div>
+        </div>
+
+        <div class="bar-row">
+          <div class="bar-head">
+            <span>席位月度额度（防共享薅羊毛）</span>
+            <span><strong>${item.monthly_used}</strong> / ${item.monthly_quota} 题 (${item.quota_percent}%)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill ${item.quota_percent > 85 ? "amber" : "emerald"}" style="width:${item.quota_percent}%"></div></div>
+        </div>
+
+        <div class="prep-subcard">
+          <div style="font-weight:700; margin-bottom:6px;">🎯 课前 3 分钟速览 · 本周卡壳 Top 3 知识点（首要错因：${escapeHtml(item.top_error_reason)}）</div>
+          <div class="tag-group">${kpHtml}</div>
+        </div>
+
+        <div class="prep-subcard">
+          <div style="font-weight:700; margin-bottom:4px;">🔥 最顽固 Top 3 错题（上课直接讲这 3 道）</div>
+          ${stubHtml}
+        </div>
+      `;
+      board.appendChild(card);
+      typesetMath(card);
+    });
+  } catch (err) {
+    toast(`加载老师看板失败：${err.message}`, "error");
+  }
+}
+
+async function switchToStudentFromBoard(studentId) {
+  state.activeStudentId = studentId;
+  document.getElementById("student-switcher").value = studentId;
+  await bootstrap(true);
+  switchTab("parent");
+}
+
+async function saveTeacherBranding() {
+  if (!state.teacher) return;
+  const name = document.getElementById("t-name").value.trim();
+  const brand_title = document.getElementById("t-brand-title").value.trim();
+  try {
+    state.teacher = await api(`/api/teacher/${state.teacher.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, brand_title }),
+    });
+    document.getElementById("topbar-brand-sub").textContent = state.teacher.brand_title || state.teacher.name;
+    toast("老师自定义贴牌抬头已保存！周末巩固卷与家长周报已同步更新。", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function createStudentSeat() {
+  const name = document.getElementById("new-stu-name").value.trim();
+  if (!name) return toast("请填写学生姓名", "error");
+  try {
+    const stu = await api("/api/students", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        teacher_id: state.teacher?.id || "",
+        name,
+        grade: document.getElementById("new-stu-grade").value,
+        monthly_quota: Number(document.getElementById("new-stu-quota").value || 150),
+        expire_at: document.getElementById("new-stu-expire").value,
+        parent_webhook: document.getElementById("new-stu-webhook").value.trim(),
+      }),
+    });
+    document.getElementById("new-stu-name").value = "";
+    document.getElementById("new-stu-webhook").value = "";
+    toast(`已开通学生席位「${stu.name}」（月度上限 ${stu.monthly_quota} 题）`, "success");
+    await bootstrap(true);
+    loadTeacherBoard();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function openDiagnosisModal(studentId, studentName) {
+  document.getElementById("diag-student-id").value = studentId;
+  document.getElementById("diag-student-name").value = studentName;
+  document.getElementById("diag-month").value = new Date().toISOString().slice(0, 7);
+  document.getElementById("diag-content").value = "";
+  document.getElementById("diag-audio").value = "";
+  document.getElementById("diagnosis-modal").classList.remove("hidden");
+}
+
+function closeDiagnosisModal() {
+  document.getElementById("diagnosis-modal").classList.add("hidden");
+}
+
+async function submitMonthlyDiagnosis() {
+  const form = new FormData();
+  form.append("student_id", document.getElementById("diag-student-id").value);
+  form.append("month", document.getElementById("diag-month").value.trim());
+  form.append("content", document.getElementById("diag-content").value.trim());
+  const audioFile = document.getElementById("diag-audio").files?.[0];
+  if (audioFile) form.append("audio", audioFile);
+
+  showLoading("正在发布月度真人诊断到家长端...");
+  try {
+    await api("/api/teacher/diagnoses", { method: "POST", body: form });
+    toast("月度真人诊断已发布！家长端立即可见。", "success");
+    closeDiagnosisModal();
+    loadTeacherBoard();
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+// =========================================================
+// 三插槽模型配置弹窗
+// =========================================================
 
 async function openSettingsModal() {
   try {
@@ -1060,26 +1482,27 @@ async function openSettingsModal() {
 
     const sel = document.getElementById("set-provider");
     sel.innerHTML = "";
-    Object.entries(state.presets).forEach(([key, p]) => {
+    Object.entries(state.presets).forEach(([k, p]) => {
       const opt = document.createElement("option");
-      opt.value = key;
+      opt.value = k;
       opt.textContent = p.label;
       sel.appendChild(opt);
     });
     sel.value = cfg.provider || "qwen";
+    document.getElementById("set-shared-key").value = "";
 
-    document.getElementById("set-text-key").value = "";
-    document.getElementById("set-vision-key").value = "";
-    document.getElementById("set-text-key-status").textContent = cfg.has_text_api_key
-      ? `（已配置：${cfg.text_api_key_masked}）`
-      : "（未配置，当前为演示模式）";
-    document.getElementById("set-text-url").value = cfg.text_base_url || "";
-    document.getElementById("set-text-model").value = cfg.text_model || "";
-    document.getElementById("set-vision-url").value = cfg.vision_base_url || "";
-    document.getElementById("set-vision-model").value = cfg.vision_model || "";
-    document.getElementById("set-review-strategy").value = cfg.review_strategy || "half_month";
+    ["pre_check", "blueprint", "tutor"].forEach((slot) => {
+      const s = cfg.slots[slot] || {};
+      document.getElementById(`slot-${slot}-status`).textContent = s.has_api_key ? `（已配：${s.api_key_masked}）` : "（未配 Key）";
+      document.getElementById(`slot-${slot}-url`).value = s.base_url || "";
+      document.getElementById(`slot-${slot}-model`).value = s.model || "";
+      document.getElementById(`slot-${slot}-max`).value = s.max_tokens || 1500;
+      document.getElementById(`slot-${slot}-key`).value = "";
+    });
+
+    document.getElementById("set-review-strategy").value = cfg.review_strategy || "srs_2_7_21";
+    document.getElementById("set-webhook").value = cfg.notify_webhook_url || "";
     document.getElementById("settings-test-result").classList.add("hidden");
-
     document.getElementById("settings-modal").classList.remove("hidden");
   } catch (err) {
     toast(err.message, "error");
@@ -1091,35 +1514,47 @@ function closeSettingsModal() {
 }
 
 function onProviderPresetChange() {
-  const key = document.getElementById("set-provider").value;
-  const p = state.presets[key];
+  const p = state.presets[document.getElementById("set-provider").value];
   if (!p) return;
-  document.getElementById("set-text-url").value = p.text_base_url;
-  document.getElementById("set-text-model").value = p.text_model;
-  document.getElementById("set-vision-url").value = p.vision_base_url;
-  document.getElementById("set-vision-model").value = p.vision_model;
+  ["pre_check", "blueprint", "tutor"].forEach((slot) => {
+    if (p[slot]) {
+      document.getElementById(`slot-${slot}-url`).value = p[slot].base_url;
+      document.getElementById(`slot-${slot}-model`).value = p[slot].model;
+    }
+  });
 }
 
-async function saveSettings() {
-  const payload = {
+function collectSettingsPayload() {
+  const slots = {};
+  ["pre_check", "blueprint", "tutor"].forEach((slot) => {
+    slots[slot] = {
+      base_url: document.getElementById(`slot-${slot}-url`).value.trim(),
+      model: document.getElementById(`slot-${slot}-model`).value.trim(),
+      max_tokens: Number(document.getElementById(`slot-${slot}-max`).value || 1500),
+      api_key: document.getElementById(`slot-${slot}-key`).value.trim(),
+    };
+  });
+  return {
     provider: document.getElementById("set-provider").value,
-    text_api_key: document.getElementById("set-text-key").value.trim(),
-    text_base_url: document.getElementById("set-text-url").value.trim(),
-    text_model: document.getElementById("set-text-model").value.trim(),
-    vision_api_key: document.getElementById("set-vision-key").value.trim(),
-    vision_base_url: document.getElementById("set-vision-url").value.trim(),
-    vision_model: document.getElementById("set-vision-model").value.trim(),
+    shared_api_key: document.getElementById("set-shared-key").value.trim(),
+    slots,
     review_strategy: document.getElementById("set-review-strategy").value,
+    notify_webhook_url: document.getElementById("set-webhook").value.trim(),
   };
+}
+
+async function saveSettings(silent = false) {
   try {
     state.config = await api("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(collectSettingsPayload()),
     });
     updateModeChip();
-    toast("配置已保存并立即生效！", "success");
-    closeSettingsModal();
+    if (!silent) {
+      toast("三插槽模型与风控配置已保存生效！", "success");
+      closeSettingsModal();
+    }
   } catch (err) {
     toast(err.message, "error");
   }
@@ -1130,10 +1565,10 @@ async function clearApiKeysToDemo() {
     state.config = await api("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text_api_key: "__CLEAR__", vision_api_key: "__CLEAR__" }),
+      body: JSON.stringify({ shared_api_key: "__CLEAR__" }),
     });
     updateModeChip();
-    toast("已切换回免费演示模式", "info");
+    toast("已切回内置免费演示模式", "info");
     closeSettingsModal();
   } catch (err) {
     toast(err.message, "error");
@@ -1141,43 +1576,25 @@ async function clearApiKeysToDemo() {
 }
 
 async function testSettingsConnection() {
-  // 先保存再测试
-  await saveSettingsSilent();
-  showLoading("正在测试模型连通性...");
+  await saveSettings(true);
+  showLoading("正在并行验证三个插槽的模型连通性...");
   try {
     const res = await api("/api/settings/test", { method: "POST" });
     const box = document.getElementById("settings-test-result");
-    box.className = "variant-feedback ok";
-    box.textContent = `✅ ${res.reply || "连接成功！"}`;
+    box.className = `variant-feedback ${res.ok ? "ok" : "err"}`;
+    if (res.demo) {
+      box.textContent = `✅ ${res.reply}`;
+    } else {
+      box.innerHTML = Object.entries(res.slots || {})
+        .map(([k, v]) => `<div>${v.ok ? "✅" : "❌"} <strong>${k.toUpperCase()}</strong>: ${escapeHtml(v.detail)}</div>`)
+        .join("");
+    }
     box.classList.remove("hidden");
   } catch (err) {
-    const box = document.getElementById("settings-test-result");
-    box.className = "variant-feedback err";
-    box.textContent = `❌ ${err.message}`;
-    box.classList.remove("hidden");
+    toast(err.message, "error");
   } finally {
     hideLoading();
   }
 }
 
-async function saveSettingsSilent() {
-  const payload = {
-    provider: document.getElementById("set-provider").value,
-    text_api_key: document.getElementById("set-text-key").value.trim(),
-    text_base_url: document.getElementById("set-text-url").value.trim(),
-    text_model: document.getElementById("set-text-model").value.trim(),
-    vision_api_key: document.getElementById("set-vision-key").value.trim(),
-    vision_base_url: document.getElementById("set-vision-url").value.trim(),
-    vision_model: document.getElementById("set-vision-model").value.trim(),
-    review_strategy: document.getElementById("set-review-strategy").value,
-  };
-  state.config = await api("/api/settings", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  updateModeChip();
-}
-
-// 启动
-window.addEventListener("DOMContentLoaded", bootstrap);
+window.addEventListener("DOMContentLoaded", () => bootstrap(false));

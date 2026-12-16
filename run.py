@@ -103,7 +103,7 @@ if __name__ == "__main__":
     port = _find_available_port(requested_port, host=host)
     lan_ip = _get_lan_ip()
     print("=" * 60)
-    print("  数智伴学 · 初中数学 AI 智能体 已启动")
+    print("  数智伴学 v2.0 · 初中数学 AI 伴学智能体 已启动")
     if port != requested_port:
         print(f"  提示：端口 {requested_port} 已被占用，已自动切换至端口 {port}")
     print(f"  电脑访问：http://127.0.0.1:{port}")

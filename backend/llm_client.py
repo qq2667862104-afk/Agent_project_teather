@@ -1,23 +1,23 @@
-"""国产多模态大模型统一封装层（OpenAI 兼容协议 + 数学 LaTeX 容错解析）。
+"""国产多模态大模型统一封装层（v2：三插槽路由 + 输出硬封顶 + 用量记账 + LaTeX JSON 容错）。
 
-支持：
-- 阿里云百炼 通义千问（qwen-vl-max + qwen-plus / qwen-max）
-- 智谱清言 BigModel（glm-4v-flash / glm-4-flash）
-- 硅基流动 SiliconFlow（Qwen2.5-VL + Qwen2.5）
-- 字节火山方舟 豆包大模型
-- DeepSeek + Qwen-VL
-- 任意 OpenAI 兼容接口
+- PRE_CHECK_MODEL：阶段 0 轻量视觉预审
+- BLUEPRINT_MODEL：阶段 1 隐藏解题蓝图（带图题原图 + 确认文本联合送入）
+- TUTOR_MODEL    ：阶段 2~4 启发对话 / 独立裁判 / 变式 / 打标
+全部走 OpenAI 兼容协议，可在设置面板热切换任意厂商。
 """
 
 from __future__ import annotations
 
 import base64
+import contextvars
 import json
 import re
-from typing import Any, Dict, List
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from openai import BadRequestError, OpenAI, UnprocessableEntityError
 
+from backend import database as db
 from backend.config import config
 
 
@@ -228,173 +228,180 @@ def _extract_tag(text: str, tag: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+# =========================================================
+# v2：三插槽模型客户端（PRE_CHECK / BLUEPRINT / TUTOR）
+# =========================================================
+
+_usage_ctx: contextvars.ContextVar[Dict[str, str]] = contextvars.ContextVar("usage_ctx", default={})
+
+
+@contextmanager
+def usage_context(student_id: str = "", session_id: str = "") -> Iterator[None]:
+    """在一次业务调用内标记归属学生/会话，所有模型调用自动记账到 usage_logs。"""
+    token = _usage_ctx.set({"student_id": student_id or "", "session_id": session_id or ""})
+    try:
+        yield
+    finally:
+        _usage_ctx.reset(token)
+
+
+# 统一的 JSON 输出格式约束（固定文本，放在 System Prompt 末尾，保证前缀稳定可命中 Context Caching）
+_JSON_FORMAT_RULE = (
+    "\n\n【格式硬性要求】只输出一个完整合法的 JSON 对象，不要输出多余前缀或注释；"
+    "字符串正文中的引号请使用“”或「」，不要出现未转义的英文双引号；"
+    "JSON 字符串里所有 LaTeX 反斜杠请双写（例如 \\\\frac、\\\\sqrt、\\\\triangle）。"
+)
+
+
 class LLMClient:
-    """统一文本推理与视觉识图客户端。"""
+    """按逻辑插槽路由的统一客户端；所有调用都带 max_tokens 硬封顶并记录用量。"""
 
-    def _get_text_client(self) -> OpenAI:
-        if not config.text_api_key:
-            raise LLMError("未配置文本模型 API Key，请先在右上角「⚙️ 设置」中填写。")
-        return OpenAI(
-            api_key=config.text_api_key,
-            base_url=config.text_base_url,
-            timeout=120.0,
-        )
+    def _client(self, slot: str) -> OpenAI:
+        cfg = config.slot(slot)
+        if not cfg.api_key:
+            raise LLMError(f"插槽 {slot.upper()}_MODEL 未配置 API Key，请在右上角「⚙️ 设置」中填写。")
+        timeout = 180.0 if slot == "blueprint" else 90.0
+        return OpenAI(api_key=cfg.api_key, base_url=cfg.base_url, timeout=timeout)
 
-    def _get_vision_client(self) -> OpenAI:
-        if config.needs_separate_vision_key:
-            raise LLMError(
-                "你当前文本模型与视觉模型属于不同厂商（如 DeepSeek + 通义千问），"
-                "请在右上角「⚙️ 设置」中同时填写下方的【多模态视觉识图 API Key】，"
-                "或者直接切换为同一厂商（如阿里云百炼通义千问 / 智谱 / 硅基流动，只需一个 Key）。"
+    def _record_usage(self, slot: str, resp: Any) -> None:
+        try:
+            usage = getattr(resp, "usage", None)
+            ctx = _usage_ctx.get()
+            db.add_usage_log(
+                ctx.get("student_id", ""),
+                ctx.get("session_id", ""),
+                slot,
+                config.slot(slot).model,
+                int(getattr(usage, "prompt_tokens", 0) or 0),
+                int(getattr(usage, "completion_tokens", 0) or 0),
             )
-        key = config.effective_vision_api_key
-        if not key:
-            raise LLMError("未配置多模态视觉模型 API Key，请先在右上角「⚙️ 设置」中填写。")
-        return OpenAI(
-            api_key=key,
-            base_url=config.vision_base_url,
-            timeout=90.0,
-        )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _with_image(messages: List[Dict[str, Any]], image: Optional[Tuple[bytes, str]]) -> List[Dict[str, Any]]:
+        """把图片挂到最后一条 user 消息上（原图 + 文本联合送入多模态模型）。"""
+        if not image:
+            return messages
+        img_bytes, mime = image
+        data_url = f"data:{mime or 'image/jpeg'};base64,{base64.b64encode(img_bytes).decode('utf-8')}"
+        out = list(messages)
+        for i in range(len(out) - 1, -1, -1):
+            if out[i]["role"] == "user":
+                text = out[i]["content"] if isinstance(out[i]["content"], str) else ""
+                out[i] = {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                        {"type": "text", "text": text},
+                    ],
+                }
+                break
+        return out
 
     def chat_text(
         self,
+        slot: str,
         system_prompt: str,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.35,
+        max_tokens: Optional[int] = None,
     ) -> str:
-        client = self._get_text_client()
-        full_messages = [{"role": "system", "content": system_prompt}] + messages
+        client = self._client(slot)
+        cfg = config.slot(slot)
+        full = [{"role": "system", "content": system_prompt}] + messages
         try:
             resp = client.chat.completions.create(
-                model=config.text_model,
-                messages=full_messages,  # type: ignore[arg-type]
+                model=cfg.model,
+                messages=full,  # type: ignore[arg-type]
                 temperature=temperature,
+                max_tokens=max_tokens or cfg.max_tokens,
             )
-            return (resp.choices[0].message.content or "").strip()
         except Exception as exc:
-            raise LLMError(f"文本模型调用失败（{config.text_model}）：{exc}") from exc
+            raise LLMError(f"{slot.upper()}_MODEL 调用失败（{cfg.model}）：{exc}") from exc
+        self._record_usage(slot, resp)
+        return (resp.choices[0].message.content or "").strip()
 
     def _call_json_once(
         self,
+        slot: str,
         client: OpenAI,
-        full_messages: List[Dict[str, str]],
+        full_messages: List[Dict[str, Any]],
         temperature: float,
         use_json_mode: bool,
-        max_tokens: int | None,
-    ) -> tuple[str, str, bool]:
-        """执行单次 JSON 推理，自动兼容不支持 json_object 或 max_tokens 较大的模型接口。"""
-        attempts: List[tuple[bool, int | None]] = []
-        if use_json_mode and max_tokens is not None:
-            attempts.append((True, max_tokens))
-        if use_json_mode:
-            attempts.append((True, None))
-        if max_tokens is not None:
-            attempts.append((False, max_tokens))
-        attempts.append((False, None))
-
+        max_tokens: int,
+    ) -> Tuple[str, str, bool]:
+        cfg = config.slot(slot)
+        attempts = [(True, max_tokens), (False, max_tokens)] if use_json_mode else [(False, max_tokens)]
         last_exc: Exception | None = None
         for json_mode, limit in attempts:
             kwargs: Dict[str, Any] = {
-                "model": config.text_model,
+                "model": cfg.model,
                 "messages": full_messages,
                 "temperature": temperature,
+                "max_tokens": limit,
             }
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
-            if limit is not None:
-                kwargs["max_tokens"] = limit
             try:
                 resp = client.chat.completions.create(**kwargs)
-                choice = resp.choices[0]
-                content = (choice.message.content or "").strip()
-                finish_reason = str(getattr(choice, "finish_reason", "") or "")
-                return content, finish_reason, json_mode
             except (BadRequestError, UnprocessableEntityError) as exc:
                 last_exc = exc
                 continue
             except Exception as exc:
-                raise LLMError(f"结构化推理失败（{config.text_model}）：{exc}") from exc
-
-        raise LLMError(f"结构化推理失败（{config.text_model}）：{last_exc}") from last_exc
+                raise LLMError(f"{slot.upper()}_MODEL 结构化推理失败（{cfg.model}）：{exc}") from exc
+            self._record_usage(slot, resp)
+            choice = resp.choices[0]
+            return (choice.message.content or "").strip(), str(getattr(choice, "finish_reason", "") or ""), json_mode
+        raise LLMError(f"{slot.upper()}_MODEL 结构化推理失败（{cfg.model}）：{last_exc}") from last_exc
 
     def chat_json(
         self,
+        slot: str,
         system_prompt: str,
-        messages: List[Dict[str, str]],
-        temperature: float = 0.25,
-        max_tokens: int = 8192,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
+        image: Optional[Tuple[bytes, str]] = None,
     ) -> Dict[str, Any]:
-        client = self._get_text_client()
-        full_messages = [
-            {
-                "role": "system",
-                "content": system_prompt
-                + "\n\n【格式硬性要求】你必须严格输出一个完整合法的 JSON 对象，不要输出多余前缀或注释；"
-                + "字符串正文中的中文引号请使用“”或「」，不要出现未转义的英文双引号 \"；"
-                + "JSON 字符串里所有 LaTeX 反斜杠请双写（例如 \\\\frac、\\\\sqrt、\\\\triangle、\\\\parallel）。",
-            }
-        ] + messages
-
-        content, finish_reason, used_json_mode = self._call_json_once(
-            client, full_messages, temperature=temperature, use_json_mode=True, max_tokens=max_tokens
-        )
+        client = self._client(slot)
+        limit = int(max_tokens or config.slot(slot).max_tokens)
+        full = [{"role": "system", "content": system_prompt + _JSON_FORMAT_RULE}] + self._with_image(messages, image)
+        content, finish, used_json = self._call_json_once(slot, client, full, temperature, True, limit)
         try:
             return _extract_json(content)
         except LLMError as first_err:
-            if finish_reason == "length":
-                retry_note = (
-                    "你上一次输出因为内容过长被截断，导致 JSON 不完整。"
-                    "请重新输出完整且精炼的合法 JSON 对象，压缩每条解析的字数，确保整个 JSON 完整闭合。"
-                )
+            if finish == "length":
+                # 输出硬封顶触发：不再无限加预算，只要求压缩重写一次
+                note = "你上一次输出过长被截断。请重新输出更精炼的完整 JSON，压缩每条文字，确保 JSON 完整闭合。"
             else:
-                retry_note = (
-                    f"你上一次输出未能解析为合法 JSON（{first_err}）。"
-                    "请严格重新输出一个完整合法的 JSON 对象：不要出现未转义的英文双引号，所有 LaTeX 反斜杠务必双写。"
-                )
-            retry_messages = full_messages + [{"role": "user", "content": retry_note}]
-            content2, finish_reason2, _ = self._call_json_once(
-                client,
-                retry_messages,
-                temperature=min(temperature, 0.2),
-                use_json_mode=used_json_mode,
-                max_tokens=max_tokens,
-            )
+                note = f"你上一次输出未能解析为合法 JSON（{first_err}）。请严格重新输出完整合法的 JSON 对象。"
+            retry = full + [{"role": "assistant", "content": content[:2000]}, {"role": "user", "content": note}]
+            content2, finish2, _ = self._call_json_once(slot, client, retry, min(temperature, 0.2), used_json, limit)
             try:
                 return _extract_json(content2)
             except LLMError as second_err:
-                trunc_hint = "（疑似输出过长被截断）" if finish_reason2 == "length" else ""
-                raise LLMError(f"结构化推理失败（{config.text_model}）{trunc_hint}：{second_err}") from second_err
+                hint = "（输出触达 max_tokens 硬封顶）" if finish2 == "length" else ""
+                raise LLMError(f"{slot.upper()}_MODEL 结构化输出失败{hint}：{second_err}") from second_err
 
-    def recognize_problem_image(
-        self,
-        image_bytes: bytes,
-        mime_type: str = "image/jpeg",
-    ) -> Dict[str, Any]:
-        """调用多模态视觉大模型识别拍照题目。
-
-        采用 XML 标签格式输出而非 JSON，彻底避免视觉模型输出 \\frac、\\sqrt、\\triangle 时触发 JSON 转义错误！
-        """
-        b64 = base64.b64encode(image_bytes).decode("utf-8")
-        data_url = f"data:{mime_type};base64,{b64}"
-
+    # ---------------- 阶段 0：轻量预审 ----------------
+    def precheck_image(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> Dict[str, Any]:
+        """PRE_CHECK_MODEL：提取题干文字/公式 + 判断有无配图 + 难度 1~3（XML 标签输出，规避 JSON 转义问题）。"""
         prompt = (
-            "你是一位经验丰富的中国初中数学教研员。请准确识别图片中的数学题目，严格按以下三个标签输出，不要解题：\n\n"
-            "<PROBLEM>\n"
-            "完整抄录题目文字，所有数学符号、分数、根号、方程、三角形、角度等用规范的 $...$ 行内 LaTeX 表示；"
-            "如果图片里有学生手写草稿或错解，请忽略手写内容，只还原印刷原题。\n"
-            "</PROBLEM>\n\n"
-            "<GEOMETRY>\n"
-            "如果题目配有几何图形、函数图像、数轴或表格，请精确描述图形中所有点、线段、角、平行/垂直/圆/坐标等已知条件；若无配图请留空。\n"
-            "</GEOMETRY>\n\n"
-            "<NOTE>\n"
-            "如有反光、模糊或遮挡，提醒学生重点核对哪几个数字或字母；如果清晰则写：识别清晰，请核对后开始讲解。\n"
-            "</NOTE>"
+            "你是中国初中数学教研员。图片是学生框选的【一道】数学题。不要解题，严格按以下标签输出：\n"
+            "<PROBLEM>完整抄录印刷题干，数学符号用 $...$ 行内 LaTeX；忽略手写草稿；若图中有多道题只抄最完整的那一道。</PROBLEM>\n"
+            "<HAS_DIAGRAM>true 或 false（题目是否依赖几何图形/函数图像/数轴/表格才能作答）</HAS_DIAGRAM>\n"
+            "<DIAGRAM_BRIEF>若有配图，用一句话概括图中关键点线关系（仅供学生核对，不用于解题）；无图留空</DIAGRAM_BRIEF>\n"
+            "<DIFFICULTY>1、2 或 3（1=基础计算/概念，2=中档综合，3=压轴/多问综合）</DIFFICULTY>\n"
+            "<NOTE>若有反光/模糊/遮挡，提醒学生重点核对哪几个数字或字母；清晰则写：识别清晰，请核对后开始。</NOTE>"
         )
-
-        client = self._get_vision_client()
+        slot = "pre_check"
+        client = self._client(slot)
+        cfg = config.slot(slot)
+        data_url = f"data:{mime_type};base64,{base64.b64encode(image_bytes).decode('utf-8')}"
         try:
             resp = client.chat.completions.create(
-                model=config.vision_model,
+                model=cfg.model,
                 messages=[
                     {
                         "role": "user",
@@ -405,54 +412,42 @@ class LLMClient:
                     }
                 ],  # type: ignore[arg-type]
                 temperature=0.1,
+                max_tokens=cfg.max_tokens,
             )
-            content = (resp.choices[0].message.content or "").strip()
         except Exception as exc:
-            raise LLMError(
-                f"拍照识题失败（模型：{config.vision_model}，接口：{config.vision_base_url}）：{exc}"
-            ) from exc
+            raise LLMError(f"阶段0 预审识题失败（{cfg.model}）：{exc}") from exc
+        self._record_usage(slot, resp)
+        content = (resp.choices[0].message.content or "").strip()
 
-        problem_text = _extract_tag(content, "PROBLEM")
-        geometry_desc = _extract_tag(content, "GEOMETRY")
-        note = _extract_tag(content, "NOTE")
-
-        # 兼容兜底：万一某些模型依然输出了 JSON 或纯文本
-        if not problem_text:
-            maybe_json, _ = _try_parse_json_obj(content)
-            if maybe_json and maybe_json.get("problem_text"):
-                problem_text = str(maybe_json.get("problem_text", "")).strip()
-                geometry_desc = str(maybe_json.get("geometry_description", "")).strip()
-                note = str(maybe_json.get("confidence_note", "")).strip()
-            else:
-                problem_text = content
-
-        if not problem_text:
-            raise LLMError("视觉模型返回了空内容，请重新拍摄更清晰、端正的题目照片再试。")
-
+        problem = _extract_tag(content, "PROBLEM") or content
+        has_diagram = _extract_tag(content, "HAS_DIAGRAM").lower() in ("true", "yes", "1", "是")
+        try:
+            difficulty = int(re.findall(r"[123]", _extract_tag(content, "DIFFICULTY") or "2")[0])
+        except Exception:
+            difficulty = 2
+        if not problem.strip():
+            raise LLMError("预审模型返回空内容，请重新框选更清晰的题目区域。")
         return {
-            "problem_text": problem_text,
-            "geometry_description": geometry_desc,
-            "has_figure": bool(geometry_desc),
-            "confidence_note": note or f"已由 {config.vision_model} 识别完成，请核对公式与符号无误后开始讲解。",
-            "is_demo_fallback": False,
+            "problem_text": problem.strip(),
+            "has_diagram": has_diagram,
+            "diagram_brief": _extract_tag(content, "DIAGRAM_BRIEF"),
+            "difficulty": difficulty,
+            "note": _extract_tag(content, "NOTE") or "识别完成，请核对数字与符号后开始。",
         }
 
     def test_connection(self) -> Dict[str, Any]:
-        """测试当前配置的 API Key 是否可用，并检查跨厂商视觉 Key 提醒。"""
-        reply = self.chat_text(
-            "你是一个数学助手。",
-            [{"role": "user", "content": "请只回复：连接成功"}],
-            temperature=0.0,
-        )
-        warning = ""
-        if config.needs_separate_vision_key:
-            warning = " ⚠️ 注意：你当前文本和视觉属于不同厂商，但还没填写【多模态视觉识图 API Key】，拍照识图会失败，请补填或切换为同厂商预设！"
-        return {
-            "ok": True,
-            "model": config.text_model,
-            "vision_model": config.vision_model,
-            "reply": f"文本模型（{config.text_model}）连接成功！{warning}",
-        }
+        results: Dict[str, Any] = {}
+        for slot in ("pre_check", "blueprint", "tutor"):
+            cfg = config.slot(slot)
+            if not cfg.api_key:
+                results[slot] = {"ok": False, "detail": "未配置 API Key"}
+                continue
+            try:
+                reply = self.chat_text(slot, "你是数学助手。", [{"role": "user", "content": "只回复：OK"}], 0.0, 16)
+                results[slot] = {"ok": True, "detail": f"{cfg.model} 连接成功（{reply[:12]}）"}
+            except LLMError as exc:
+                results[slot] = {"ok": False, "detail": str(exc)[:300]}
+        return {"ok": all(r["ok"] for r in results.values()), "slots": results}
 
 
 llm_client = LLMClient()

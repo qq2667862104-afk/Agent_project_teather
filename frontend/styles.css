@@ -1249,3 +1249,245 @@ details summary {
   font-weight: 600;
   margin-top: 6px;
 }
+
+
+/* =========================================================
+   v2 迭代新增样式：框选裁题、三插槽配置、家长周报、老师备课看板
+   ========================================================= */
+
+.ver-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  vertical-align: middle;
+  margin-left: 4px;
+}
+
+.select-compact {
+  padding: 6px 10px;
+  font-size: 13px;
+  max-width: 170px;
+}
+
+.quota-pill,
+.timer-pill {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.timer-pill.overtime {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.tag-amber {
+  background: var(--amber-soft);
+  color: #92400e;
+}
+
+.tag-emerald {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+/* 拍照手动框选裁题工作区 */
+.crop-workspace {
+  background: #0f172a;
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 280px;
+  max-height: 62vh;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+#crop-canvas {
+  max-width: 100%;
+  max-height: 58vh;
+  cursor: crosshair;
+  border-radius: 6px;
+  display: block;
+}
+
+/* 单道微变式作答栏 */
+.variant-submit-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.variant-submit-row .input {
+  flex: 1;
+  min-width: 220px;
+}
+
+.stats-row.four-cols {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 820px) {
+  .stats-row.four-cols {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* 家长端：每周专属巩固卷 Hero 卡片 */
+.paper-hero-card {
+  background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%);
+  border: 1.5px solid #bfdbfe;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+
+.paper-hero-left {
+  flex: 1;
+  min-width: 260px;
+}
+
+.paper-hero-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 210px;
+}
+
+/* 可视化进度条（周报 & 席位额度） */
+.bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0;
+}
+
+.bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #6366f1);
+}
+
+.bar-fill.amber {
+  background: linear-gradient(90deg, #f59e0b, #ef4444);
+}
+
+.bar-fill.emerald {
+  background: linear-gradient(90deg, #10b981, #059669);
+}
+
+/* 老师 3 分钟课前备课看板 */
+.prep-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 560px) {
+  .prep-board {
+    grid-template-columns: 1fr;
+  }
+}
+
+.prep-student-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  background: #fafcff;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.prep-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.prep-subcard {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.stubborn-mini {
+  padding: 6px 0;
+  border-bottom: 1px dashed #e2e8f0;
+  font-size: 12.5px;
+}
+
+.stubborn-mini:last-child {
+  border-bottom: none;
+}
+
+/* 三插槽设置弹窗 */
+.modal-card.modal-wide {
+  max-width: 820px;
+}
+
+.slots-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.slot-box {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.slot-title {
+  font-weight: 700;
+  font-size: 13px;
+  margin-bottom: 2px;
+}
+
+.diag-card {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--purple);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #faf5ff;
+  font-size: 13px;
+}
+
+.diag-card audio {
+  width: 100%;
+  margin-top: 8px;
+  height: 36px;
+}

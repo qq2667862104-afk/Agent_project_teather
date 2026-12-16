@@ -3,8 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>数智伴学 · 初中数学 AI 智能体</title>
-  <!-- KaTeX 数学公式渲染（国内 BootCDN / jsDelivr 双兜底） -->
+  <title>数智伴学 v2 · 初中数学 AI 私教伴学系统</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
@@ -17,24 +16,22 @@
       <div class="brand" onclick="switchTab('study')">
         <div class="brand-logo">∑</div>
         <div>
-          <div class="brand-title">数智伴学 · 初中数学 AI 智能体</div>
-          <div class="brand-sub">拍题启发 → 拓展易错 → 强制变式 → 套路归档 → 周期复盘</div>
+          <div class="brand-title">数智伴学 <span class="ver-badge">v2.0</span></div>
+          <div class="brand-sub" id="topbar-brand-sub">私教方法论数字化 · 家长可视化伴学</div>
         </div>
       </div>
 
       <nav class="nav-tabs">
-        <button class="nav-tab active" data-tab="study" onclick="switchTab('study')">
-          📸 拍照伴学
-        </button>
-        <button class="nav-tab" data-tab="mistakes" onclick="switchTab('mistakes')">
-          📚 个人错题库 <span class="badge-pill" id="nav-mistake-count">0</span>
-        </button>
+        <button class="nav-tab active" data-tab="study" onclick="switchTab('study')">📸 学生伴学</button>
         <button class="nav-tab" data-tab="review" onclick="switchTab('review')">
-          🔔 定期复习 <span class="badge-pill danger hidden" id="nav-due-count">0</span>
+          📚 错题与复习 <span class="badge-pill danger hidden" id="nav-due-count">0</span>
         </button>
+        <button class="nav-tab" data-tab="parent" onclick="switchTab('parent')">👨‍👩‍👧 家长周报 &amp; 巩固卷</button>
+        <button class="nav-tab" data-tab="teacher" onclick="switchTab('teacher')">👩‍🏫 老师备课看板</button>
       </nav>
 
       <div class="topbar-actions">
+        <select id="student-switcher" class="select select-compact" onchange="onSwitchStudent()" title="切换当前学生席位"></select>
         <button class="mode-chip" id="mode-chip" onclick="openSettingsModal()">
           <span class="dot"></span>
           <span id="mode-chip-text">加载中...</span>
@@ -44,83 +41,102 @@
     </div>
   </header>
 
-  <!-- 到期错题主动推送提醒条 -->
+  <!-- 到期复习主动提醒条 -->
   <div id="due-banner" class="due-banner hidden">
     <div class="due-banner-inner">
       <div class="due-banner-text">
         <span>🔔</span>
-        <span id="due-banner-msg">你有到期错题需要复习！</span>
+        <span id="due-banner-msg">有到期错题需要复习！</span>
       </div>
-      <button class="btn btn-amber btn-sm" onclick="switchTab('review')">立即去查漏补缺 →</button>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-outline btn-sm" onclick="switchTab('parent')">📄 导出周末巩固卷</button>
+        <button class="btn btn-amber btn-sm" onclick="switchTab('review')">立即去复习 →</button>
+      </div>
     </div>
   </div>
 
-  <!-- 主内容区 -->
   <main class="container">
-    <!-- ==================== TAB 1: 拍照伴学主工作台 ==================== -->
+    <!-- ==================== TAB 1: 学生端（低阻力、防泄题、单题 5 分钟闭环） ==================== -->
     <section id="tab-study" class="tab-panel active">
-      <!-- 7步学习闭环进度条 -->
       <div class="stepper-card">
         <div class="stepper" id="learning-stepper">
-          <div class="step active" data-step="1"><span class="step-num">1</span><span class="step-label">拍照/传题</span></div>
-          <div class="step" data-step="2"><span class="step-num">2</span><span class="step-label">启发讲解</span></div>
-          <div class="step" data-step="3"><span class="step-num">3</span><span class="step-label">拓展易错</span></div>
-          <div class="step" data-step="4"><span class="step-num">4</span><span class="step-label">变式闯关</span></div>
-          <div class="step" data-step="5"><span class="step-num">5</span><span class="step-label">总结归档</span></div>
-          <div class="step" data-step="6"><span class="step-num">6</span><span class="step-label">到期复习</span></div>
+          <div class="step active" data-step="0"><span class="step-num">0</span><span class="step-label">框选裁题</span></div>
+          <div class="step" data-step="1"><span class="step-num">1</span><span class="step-label">核对题干</span></div>
+          <div class="step" data-step="2"><span class="step-num">2</span><span class="step-label">分步启发</span></div>
+          <div class="step" data-step="3"><span class="step-num">3</span><span class="step-label">1道微变式</span></div>
+          <div class="step" data-step="4"><span class="step-num">4</span><span class="step-label">母题归档</span></div>
         </div>
-        <button class="btn btn-ghost btn-sm" id="btn-new-session" onclick="resetToNewProblem()" style="display:none;">
-          ＋ 学习新题目
-        </button>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="quota-pill" id="topbar-quota-pill">本月额度 0/150</span>
+          <button class="btn btn-ghost btn-sm" id="btn-new-session" onclick="resetToNewProblem()" style="display:none;">＋ 新题目</button>
+        </div>
       </div>
 
-      <!-- 阶段 0：上传拍照 / 输入题目 -->
+      <!-- 阶段 0：拍照上传 + 前端框选单道题裁剪 / 文字输入 -->
       <div id="view-upload" class="stage-view">
         <div class="grid-two">
           <div class="card">
-            <h2 class="card-title">📸 拍照或上传不会的数学题</h2>
-            <p class="card-desc">支持手机直接拍照、拖拽图片、或按 <kbd>Ctrl + V</kbd> 直接粘贴截图</p>
+            <h2 class="card-title">📸 拍照上传并框选单道题</h2>
+            <p class="card-desc">拍整页试卷也不怕！上传后直接用手指或鼠标<strong>框选单道题</strong>，过滤无关题目，再 1~2 秒提字核对。</p>
 
             <label class="upload-zone" id="upload-zone" for="file-input">
               <input id="file-input" type="file" accept="image/*" capture="environment" hidden />
               <div class="upload-icon">📷</div>
-              <div class="upload-main">点击拍照 / 选择题目照片</div>
-              <div class="upload-sub">支持 JPG / PNG / WebP，AI 会自动转成清晰数学公式并识别几何图形</div>
+              <div class="upload-main">点击拍照 / 选择题目照片（支持拖拽或 Ctrl+V 贴图）</div>
+              <div class="upload-sub">支持 JPG / PNG / WebP · 上传后将打开框选裁题工具</div>
             </label>
 
-            <div class="divider"><span>或者直接输入文字题目</span></div>
-
-            <textarea
-              id="manual-problem-input"
-              class="textarea"
-              rows="3"
-              placeholder="例如：已知关于 x 的一元二次方程 (m-1)x² - 2x + 1 = 0 有两个不相等的实数根，求 m 的取值范围。"
-            ></textarea>
+            <div class="divider"><span>或直接输入文字题干</span></div>
+            <textarea id="manual-problem-input" class="textarea" rows="3" placeholder="例如：已知关于 x 的一元二次方程 (m-1)x² - 2x + 1 = 0 有两个不相等的实数根，求 m 的取值范围。"></textarea>
             <div class="form-footer">
-              <button class="btn btn-primary" onclick="startFromTextInput()">开始识别与讲解 →</button>
+              <button class="btn btn-primary" onclick="startFromTextInput()">进入题干核对 →</button>
             </div>
           </div>
 
           <div class="card">
-            <h2 class="card-title">⚡ 一键试玩 · 初中数学高频易错真题</h2>
-            <p class="card-desc">手头暂时没题？点下面任意一道经典初中题，立刻体验完整的 7 步智能伴学闭环：</p>
+            <h2 class="card-title">⚡ 一键体验 · 初中高频易错真题</h2>
+            <p class="card-desc">点任意一道经典题，直接体验 <strong>隐藏蓝图硬隔离 + 3 级梯度提示 + 单道 SymPy 防幻觉微变式</strong>：</p>
             <div id="sample-problems-list" class="sample-list"></div>
 
             <div id="recent-sessions-box" class="recent-box hidden">
-              <h3 class="sub-title">🕒 最近学习记录（点击继续）</h3>
+              <h3 class="sub-title">🕒 最近伴学记录（点击继续）</h3>
               <div id="recent-sessions-list" class="recent-list"></div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 阶段 1：确认识题结果 -->
+      <!-- 阶段 0.5：前端手动框选裁题视图 -->
+      <div id="view-crop" class="stage-view hidden">
+        <div class="card">
+          <div class="stage-header">
+            <div>
+              <span class="stage-tag">阶段 0 · 手动框选单道题</span>
+              <h2 class="card-title">拖拽框选要讲解的那 1 道题（避开整页无关题）</h2>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-outline btn-sm" onclick="rotateCropImage()">↻ 旋转 90°</button>
+              <button class="btn btn-outline btn-sm" onclick="selectFullCrop()">全图选中</button>
+              <button class="btn btn-ghost btn-sm" onclick="cancelCrop()">重新选图</button>
+            </div>
+          </div>
+          <div class="crop-workspace">
+            <canvas id="crop-canvas"></canvas>
+          </div>
+          <div class="stage-next-bar" style="margin-top:14px;">
+            <div class="muted-sm" id="crop-size-hint">提示：在图片上按住拖拽拉出矩形框即可框选单道题（手机支持单指框选）。</div>
+            <button class="btn btn-primary btn-lg" onclick="submitCroppedImage()">✂️ 确认裁剪并 1 秒识题 →</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 阶段 1：识图二次确认 -->
       <div id="view-confirm" class="stage-view hidden">
         <div class="card">
           <div class="stage-header">
             <div>
-              <span class="stage-tag">第 1 步 · 核对题干</span>
-              <h2 class="card-title">请确认 AI 识别的题目是否准确</h2>
+              <span class="stage-tag">阶段 0→1 · 3 秒二次核对</span>
+              <h2 class="card-title">确认题干数字与符号无误后，生成隐藏解题蓝图</h2>
             </div>
           </div>
 
@@ -128,12 +144,12 @@
 
           <div class="grid-two-uneven">
             <div id="confirm-image-wrap" class="preview-image-box hidden">
-              <div class="label-sm">原始题目照片</div>
-              <img id="confirm-image" alt="题目原图" />
+              <div class="label-sm">裁剪后的单道题原图</div>
+              <img id="confirm-image" alt="裁剪题图" />
             </div>
 
             <div class="confirm-form">
-              <label class="label-sm">题干内容（支持直接修正，公式用 $...$ 包裹）</label>
+              <label class="label-sm">题干内容（点击可直接修正错字/数字，公式用 $...$ 包裹）</label>
               <textarea id="confirm-problem-text" class="textarea" rows="4" oninput="renderConfirmPreview()"></textarea>
 
               <div class="math-preview-box">
@@ -141,29 +157,48 @@
                 <div id="confirm-math-preview" class="math-content"></div>
               </div>
 
-              <label class="label-sm" style="margin-top:12px;">几何图形 / 配图补充描述（如无配图可留空）</label>
-              <input id="confirm-geometry-desc" class="input" placeholder="例如：△ABC 中 AB=AC，点 D 在 BC 上..." />
+              <div class="grid-two" style="margin-top:12px;">
+                <div>
+                  <label class="label-sm">是否含几何/函数配图（决定路由策略）</label>
+                  <select id="confirm-has-diagram" class="select full-width">
+                    <option value="false">无配图（纯代数 → 文本推理 + SymPy 验算）</option>
+                    <option value="true">有配图（原图 + 精准题干 联合送入多模态旗舰）</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="label-sm">题目难度预评（决定分流成本）</label>
+                  <select id="confirm-difficulty" class="select full-width">
+                    <option value="1">1 级 · 基础题（低价模型 + SymPy 快路）</option>
+                    <option value="2">2 级 · 中档题（标准蓝图推理）</option>
+                    <option value="3">3 级 · 压轴题（旗舰深度推演，封顶 18k tokens）</option>
+                  </select>
+                </div>
+              </div>
 
-              <label class="label-sm" style="margin-top:12px;">你做这道题时卡在哪一步了？（选填，有助于精准定位错因）</label>
-              <input id="confirm-stuck-note" class="input" placeholder="例如：完全没思路 / 算出来 m<2 但答案还要 m≠1 没懂为什么..." />
+              <label class="label-sm" style="margin-top:12px;">你卡在哪一步了？（选填）</label>
+              <input id="confirm-stuck-note" class="input" placeholder="例如：完全没思路 / 算出来 m<2 但漏了 m≠1..." />
 
               <div class="form-footer">
                 <button class="btn btn-outline" onclick="resetToNewProblem()">重新传题</button>
-                <button class="btn btn-primary btn-lg" id="btn-confirm-start" onclick="confirmProblemAndStart()">
-                  题干无误，进入启发式讲解 →
-                </button>
+                <button class="btn btn-primary btn-lg" onclick="confirmProblemAndStart()">题干无误，开始分步启发引导 →</button>
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 阶段 2：苏格拉底启发式讲解 -->
+      <!-- 阶段 2：分步启发循环（蓝图硬隔离 + 独立裁判 + 3 级梯度提示） -->
       <div id="view-tutor" class="stage-view hidden">
         <div class="card problem-pin-card">
           <div class="pin-header">
-            <span class="stage-tag">当前题目</span>
-            <span class="muted-sm">启发式讲解模式：AI 老师不会直接灌输答案，而是带你一步步自己悟出来</span>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <span class="stage-tag" id="tutor-step-badge">第 1/3 步</span>
+              <span class="tag tag-kp" id="tutor-goal-badge">本步目标</span>
+              <span class="tag" id="tutor-route-badge">路由中</span>
+              <span class="tag tag-amber" id="tutor-hint-badge">提示等级 0/3</span>
+              <span class="tag tag-emerald hidden" id="tutor-shield-badge">🛡️ 防泄题拦截 0 次</span>
+            </div>
+            <span class="timer-pill" id="tutor-timer">⏱️ 00:00 / 05:00</span>
           </div>
           <div id="tutor-problem-display" class="math-content pin-problem"></div>
         </div>
@@ -172,7 +207,7 @@
           <div id="tutor-chat-messages" class="chat-messages"></div>
 
           <div class="math-toolbar">
-            <span class="muted-sm">常用数学符号快捷输入：</span>
+            <span class="muted-sm">快捷符号：</span>
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '≠')">≠</button>
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '≥')">≥</button>
             <button type="button" class="sym-btn" onclick="insertSymbol('tutor-input', '≤')">≤</button>
@@ -184,158 +219,151 @@
           </div>
 
           <div class="chat-input-row">
-            <textarea
-              id="tutor-input"
-              class="textarea"
-              rows="2"
-              placeholder="写下你的想法或这一步的计算结果（按 Enter 发送，Shift+Enter 换行）..."
-            ></textarea>
+            <textarea id="tutor-input" class="textarea" rows="2" placeholder="写下你对这一小步的思考（Enter 发送，Shift+Enter 换行；试试问「直接告诉我答案吧」测试防泄题！）"></textarea>
             <div class="chat-actions">
-              <button class="btn btn-primary" id="btn-tutor-send" onclick="sendTutorMessage(false)">发送思考</button>
-              <button class="btn btn-outline btn-sm" id="btn-tutor-hint" onclick="sendTutorMessage(true)">💡 给点提示</button>
+              <button class="btn btn-primary" id="btn-tutor-send" onclick="sendTutorMessage(false)">发送这一步</button>
+              <button class="btn btn-outline btn-sm" id="btn-tutor-hint" onclick="sendTutorMessage(true)">💡 升级提示</button>
             </div>
           </div>
 
           <div class="stage-next-bar" id="tutor-next-bar">
-            <div class="muted-sm" id="tutor-unlock-hint">💡 请至少跟 AI 老师互动 1 轮理清关键思路，即可解锁下一阶段</div>
-            <button class="btn btn-emerald" id="btn-go-expand" onclick="goToKnowledgeExpand()" disabled>
-              我搞懂了！进入知识点拓展 + 易错点 →
+            <div class="muted-sm" id="tutor-unlock-hint">🔒 独立裁判会在每步验收你的思路，全部步骤过关后解锁 1 道微变式验收</div>
+            <button class="btn btn-emerald" id="btn-go-variant" onclick="goToMicroVariant()" disabled>
+              思路全通！进入 1 道微变式验收 →
             </button>
           </div>
         </div>
       </div>
 
-      <!-- 阶段 3：拓展关联知识点 + 高频易错点 -->
-      <div id="view-expand" class="stage-view hidden">
+      <!-- 阶段 3：单道同构微变式验收（红线：仅 1 题 + 支持文字/拍照提交） -->
+      <div id="view-variant" class="stage-view hidden">
         <div class="card">
           <div class="stage-header">
             <div>
-              <span class="stage-tag tag-purple">第 3 步 · 举一反三知识图谱</span>
-              <h2 class="card-title" id="expand-core-point">核心考点</h2>
+              <span class="stage-tag tag-emerald">阶段 3 · 单道微变式验收（5 分钟闭环）</span>
+              <h2 class="card-title" id="variant-title">同构微变式当场巩固</h2>
             </div>
+            <span class="verify-badge" id="variant-verify-badge">SymPy 校验中</span>
           </div>
 
-          <div class="expand-grid">
-            <div class="info-block block-blue">
-              <h3>🧱 前置关联知识</h3>
-              <ul id="expand-prereq" class="styled-list math-content"></ul>
-            </div>
+          <div id="variant-question-box" class="variant-question math-content"></div>
 
-            <div class="info-block block-indigo">
-              <h3>🔗 延伸关联考点</h3>
-              <ul id="expand-related" class="styled-list math-content"></ul>
-            </div>
+          <div class="math-toolbar" style="margin-top:8px;">
+            <span class="muted-sm">快捷符号：</span>
+            <button type="button" class="sym-btn" onclick="insertSymbol('variant-answer-input', '≠')">≠</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('variant-answer-input', '≥')">≥</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('variant-answer-input', '≤')">≤</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('variant-answer-input', '±')">±</button>
+            <button type="button" class="sym-btn" onclick="insertSymbol('variant-answer-input', '√')">√</button>
           </div>
 
-          <div class="info-block block-amber" style="margin-top:16px;">
-            <h3>⚠️ 高频易错大坑（考试最容易丢分的地方！）</h3>
-            <ul id="expand-pitfalls" class="styled-list math-content"></ul>
+          <div class="variant-submit-row">
+            <input id="variant-answer-input" class="input" placeholder="输入最终答案（如：k < 4 且 k ≠ 2），或点右侧拍照提交手写作答..." />
+            <button class="btn btn-primary" id="btn-variant-submit" onclick="submitMicroVariantText()">提交验收</button>
+            <label class="btn btn-outline" style="white-space:nowrap;">
+              📷 拍照交卷
+              <input id="variant-photo-input" type="file" accept="image/*" capture="environment" hidden onchange="submitMicroVariantPhoto(this)" />
+            </label>
           </div>
 
-          <div class="info-block block-slate" style="margin-top:16px;">
-            <h3>🏆 期中 / 期末 / 中考常见考法</h3>
-            <p id="expand-exam-patterns" class="math-content"></p>
-          </div>
+          <div id="variant-feedback-box" class="hidden" style="margin-top:12px;"></div>
 
-          <div class="stage-next-bar" style="margin-top:20px;">
-            <div class="muted-sm">📌 看懂不算真会，做对同类变式题才算真正掌握！</div>
-            <button class="btn btn-primary btn-lg" id="btn-go-variants" onclick="goToVariantPractice()">
-              开始强制变式题闯关（共 3 题）→
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 阶段 4：强制 2-3 道变式题闯关 -->
-      <div id="view-variants" class="stage-view hidden">
-        <div class="card">
-          <div class="stage-header">
-            <div>
-              <span class="stage-tag tag-emerald">第 4 步 · 强制变式闯关</span>
-              <h2 class="card-title">必须逐关做对，才能解锁本题总结与错题归档</h2>
-            </div>
-            <div class="progress-pill" id="variant-progress-pill">已完成 0 / 3 关</div>
-          </div>
-
-          <div id="variants-container" class="variants-list"></div>
-
-          <div class="stage-next-bar" style="margin-top:20px;">
-            <div class="muted-sm" id="variant-lock-tip">🔒 请完成所有变式题（全部答对通关）后解锁最终总结</div>
+          <div class="stage-next-bar" style="margin-top:18px;">
+            <div class="muted-sm" id="variant-lock-tip">🔒 做对这道微变式即可生成母题口诀卡片并自动归档错题库</div>
             <button class="btn btn-emerald btn-lg" id="btn-go-summary" onclick="goToSummaryAndArchive()" disabled>
-              🔒 全部通关后解锁总结与归档
+              🎉 生成母题口诀卡片并自动归档 →
             </button>
           </div>
         </div>
       </div>
 
-      <!-- 阶段 5：套路总结 & 自动入库结果 -->
+      <!-- 阶段 4 & 5：<=150 字母题口诀卡片 + 自动入库 + 2→7→21 复习排期 -->
       <div id="view-summary" class="stage-view hidden">
         <div class="card summary-hero">
-          <div class="celebrate-badge">🎉 本题 7 步闭环前 6 步已圆满通关！</div>
-          <h2 class="summary-pattern" id="summary-pattern-name">解题套路总结</h2>
+          <div class="celebrate-badge">🎉 单题 5 分钟闭环圆满通关！已自动归档错题库</div>
+          <h2 class="summary-pattern" id="summary-mother-model">母题模型口诀</h2>
+
           <div class="mnemonic-box">
-            <div class="mnemonic-label">✨ 考场秒杀口诀</div>
-            <div class="mnemonic-text math-content" id="summary-mnemonic"></div>
+            <div class="mnemonic-label">✨ 极简母题卡片（≤ 150 字，考前一眼看懂）</div>
+            <div class="mnemonic-text math-content" id="summary-card-text"></div>
           </div>
 
-          <div class="grid-two" style="margin-top:18px;">
-            <div class="info-block block-blue">
-              <h3>🧭 通用解题步骤（一题通一类）</h3>
-              <ol id="summary-key-steps" class="styled-ol math-content"></ol>
+          <div class="grid-two" style="margin-top:16px;">
+            <div class="info-block block-amber">
+              <h3>⚠️ 核心易错点</h3>
+              <ul id="summary-pitfalls" class="styled-list math-content"></ul>
             </div>
-
             <div class="info-block block-emerald">
-              <h3>🗂️ 已自动打标存入个人错题库</h3>
-              <div id="summary-archive-tags" class="tag-group" style="margin-bottom:12px;"></div>
-              <p id="summary-advice" class="math-content" style="margin-bottom:10px;"></p>
-              <div class="next-review-chip" id="summary-next-review">⏰ 下次到期主动推送复习：计算中...</div>
+              <h3>🗂️ 自动打标与遗忘曲线排期</h3>
+              <div id="summary-tags" class="tag-group" style="margin-bottom:10px;"></div>
+              <div class="muted-sm" id="summary-indep-rate" style="margin-bottom:8px;"></div>
+              <div class="next-review-chip" id="summary-next-review">⏰ 下次间隔复习：2 天后</div>
             </div>
           </div>
 
           <div class="summary-actions">
-            <button class="btn btn-primary" onclick="resetToNewProblem()">📸 再学一道新题</button>
-            <button class="btn btn-outline" onclick="switchTab('mistakes')">📚 去个人错题库查看</button>
-            <button class="btn btn-amber" onclick="quickTimeTravelToTestReview()">
-              ⏱️ 模拟快进 15 天，立刻体验到期主动复习！
-            </button>
+            <button class="btn btn-primary" onclick="resetToNewProblem()">📸 继续学下一道题</button>
+            <button class="btn btn-amber" onclick="quickAdvanceTwoDays()">⏱️ 快进 +2 天，体验到期复习</button>
+            <button class="btn btn-outline" onclick="switchTab('parent')">📄 查看家长周报 &amp; 导出周末卷</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ==================== TAB 2: 个人错题库 ==================== -->
-    <section id="tab-mistakes" class="tab-panel">
-      <!-- 学情统计概览 -->
-      <div class="stats-row">
-        <div class="stat-card">
-          <div class="stat-label">累计收录错题</div>
-          <div class="stat-value" id="stat-total">0</div>
+    <!-- ==================== TAB 2: 错题库 & 2→7→21 动态复习 ==================== -->
+    <section id="tab-review" class="tab-panel">
+      <div class="stats-row four-cols">
+        <div class="stat-card"><div class="stat-label">累计错题数</div><div class="stat-value" id="stat-total">0</div></div>
+        <div class="stat-card stat-amber"><div class="stat-label">当前到期复习</div><div class="stat-value" id="stat-due">0</div></div>
+        <div class="stat-card stat-emerald"><div class="stat-label">已稳固掌握</div><div class="stat-value" id="stat-mastered">0</div></div>
+        <div class="stat-card"><div class="stat-label">本月席位额度</div><div class="stat-value" id="stat-quota">0/150</div></div>
+      </div>
+
+      <!-- 时光机与遗忘曲线策略 -->
+      <div class="card review-header-card">
+        <div>
+          <h2 class="card-title">🔔 动态间隔复习队列（2天 → 7天 → 21天，再错重置 2 天）</h2>
+          <p class="card-desc">
+            有效日期：<strong id="review-effective-date">-</strong>
+            <span id="review-offset-badge" class="badge-pill hidden" style="margin-left:6px;"></span>
+          </p>
         </div>
-        <div class="stat-card stat-amber">
-          <div class="stat-label">当前到期应复习</div>
-          <div class="stat-value" id="stat-due">0</div>
-        </div>
-        <div class="stat-card stat-emerald">
-          <div class="stat-label">已稳固掌握（≥4星）</div>
-          <div class="stat-value" id="stat-mastered">0</div>
+        <div class="time-machine">
+          <span class="muted-sm">🧪 时光机验证：</span>
+          <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(2, false)">+2 天</button>
+          <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(7, false)">+7 天</button>
+          <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(21, false)">+21 天</button>
+          <button class="btn btn-outline btn-sm" onclick="simulateTimeTravel(0, true)">重置今天</button>
         </div>
       </div>
 
-      <!-- 薄弱点与高频错因分析 -->
-      <div class="grid-two" style="margin-bottom:18px;">
-        <div class="card">
-          <h3 class="sub-title">🎯 查漏补缺 · 薄弱知识点排行</h3>
-          <div id="weak-points-list" class="analytics-list"></div>
+      <!-- 正在进行的在线复习测验 -->
+      <div id="active-review-card" class="card hidden" style="margin-bottom:18px; border:2px solid #2563eb;">
+        <div class="stage-header">
+          <div>
+            <span class="stage-tag" id="review-mode-tag">原题重做</span>
+            <h3 class="card-title">到期错题在线验收</h3>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="closeActiveReview()">收起</button>
         </div>
-        <div class="card">
-          <h3 class="sub-title">🔍 高频错因诊断分布</h3>
-          <div id="error-reasons-list" class="analytics-list"></div>
+        <div id="review-question-display" class="math-content review-question-box"></div>
+        <div id="review-hint-box" class="notice-info" style="margin:10px 0;"></div>
+        <textarea id="review-answer-input" class="textarea" rows="2" placeholder="输入你的复习作答..."></textarea>
+        <div class="form-footer">
+          <button class="btn btn-primary" onclick="submitReviewAnswer()">提交并更新遗忘曲线</button>
         </div>
+        <div id="review-result-box" class="hidden" style="margin-top:12px;"></div>
       </div>
 
-      <!-- 筛选栏 -->
+      <!-- 到期错题队列 -->
+      <div class="card" style="margin-bottom:18px;">
+        <h3 class="sub-title">📌 当前到期应复习错题（支持在线重做，或直接登记周末纸质卷结果）</h3>
+        <div id="due-mistakes-list" class="mistakes-grid"></div>
+      </div>
+
+      <!-- 全部错题库筛选与列表 -->
       <div class="card filter-card">
-        <select id="filter-grade" class="select" onchange="loadMistakes()">
+        <select id="filter-grade" class="select" onchange="loadQuestionsAndReview()">
           <option value="">全部年级</option>
           <option value="七年级上">七年级上</option>
           <option value="七年级下">七年级下</option>
@@ -344,154 +372,273 @@
           <option value="九年级上">九年级上</option>
           <option value="九年级下">九年级下</option>
         </select>
-        <select id="filter-reason" class="select" onchange="loadMistakes()">
-          <option value="">全部错因</option>
+        <select id="filter-reason" class="select" onchange="loadQuestionsAndReview()">
+          <option value="">全部细化错因</option>
         </select>
-        <input id="filter-search" class="input" placeholder="搜索题干、知识点或解题口诀..." oninput="debounceLoadMistakes()" />
+        <input id="filter-search" class="input" placeholder="搜索题干、知识点或母题口诀..." oninput="debounceLoadQuestions()" />
       </div>
-
-      <!-- 错题列表 -->
       <div id="mistakes-list" class="mistakes-grid"></div>
+
+      <div class="card" style="margin-top:18px;">
+        <h3 class="sub-title">📜 复习追踪记录</h3>
+        <div id="review-logs-list" class="logs-list"></div>
+      </div>
     </section>
 
-    <!-- ==================== TAB 3: 定期复习中心 ==================== -->
-    <section id="tab-review" class="tab-panel">
-      <!-- 时光机与复习策略控制条 -->
-      <div class="card review-header-card">
-        <div>
-          <h2 class="card-title">🔔 到期错题自动复习引擎</h2>
-          <p class="card-desc">
-            当前系统日期：<strong id="review-effective-date">-</strong>
-            <span id="review-offset-badge" class="badge-pill hidden" style="margin-left:6px;"></span>
-            ｜ 复习周期：<strong id="review-strategy-label">半月/月度复习（15→30→60天）</strong>
-          </p>
+    <!-- ==================== TAB 3: 家长端（可视化、可打印、强获得感） ==================== -->
+    <section id="tab-parent" class="tab-panel">
+      <!-- 核心付费抓手：每周专属 A4 错题巩固卷（PDF） -->
+      <div class="card paper-hero-card">
+        <div class="paper-hero-left">
+          <span class="stage-tag tag-emerald">核心付费抓手 · 周末可打印</span>
+          <h2 class="card-title" id="parent-paper-title">《王老师专属 · 初中数学本周突破卷》</h2>
+          <p class="card-desc" id="parent-paper-desc">自动汇总本周新错题 + 到期历史间隔复习题，一键生成 1 页 A4 可打印 PDF 巩固卷（附末页独立解析与母题口诀），彻底解决孩子不主动复习难题！</p>
         </div>
-        <div class="time-machine">
-          <span class="muted-sm">🧪 测试到期推送：</span>
-          <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(15, false)">⏱️ 快进 +15 天</button>
-          <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(30, false)">⏱️ 快进 +30 天</button>
-          <button class="btn btn-outline btn-sm" onclick="simulateTimeTravel(0, true)">重置为今天</button>
+        <div class="paper-hero-actions">
+          <button class="btn btn-primary btn-lg" onclick="openWeeklyPaperPrint()">🖨️ 预览 / 打印 A4 巩固卷</button>
+          <button class="btn btn-emerald" onclick="downloadWeeklyPaperPdf()">⬇️ 一键导出 PDF 文件</button>
         </div>
       </div>
 
-      <!-- 正在进行的复习测验卡片 -->
-      <div id="active-review-card" class="card hidden" style="margin-bottom:18px; border:2px solid #2563EB;">
+      <!-- 家长周报 KPI -->
+      <div class="stats-row four-cols">
+        <div class="stat-card"><div class="stat-label">本周攻克错题</div><div class="stat-value" id="p-stat-week">0</div></div>
+        <div class="stat-card stat-emerald"><div class="stat-label">独立思考率</div><div class="stat-value" id="p-stat-indep">0%</div></div>
+        <div class="stat-card"><div class="stat-label">平均单题用时</div><div class="stat-value" id="p-stat-mins">0 分</div></div>
+        <div class="stat-card stat-amber"><div class="stat-label">防抄答案拦截</div><div class="stat-value" id="p-stat-shield">0 次</div></div>
+      </div>
+
+      <div class="grid-two" style="margin-bottom:18px;">
+        <div class="card">
+          <h3 class="sub-title">🎯 本周高频薄弱知识点</h3>
+          <div id="parent-weak-list" class="analytics-list"></div>
+        </div>
+        <div class="card">
+          <h3 class="sub-title">🔍 真实错因分布（告别笼统“粗心”）</h3>
+          <div id="parent-reason-list" class="analytics-list"></div>
+        </div>
+      </div>
+
+      <!-- 反复出错的顽固漏洞清单 -->
+      <div class="card" style="margin-bottom:18px;">
+        <h3 class="sub-title">🚩 反复出错的“顽固漏洞”清单（建议周末重点重做）</h3>
+        <div id="parent-stubborn-list" class="mistakes-grid"></div>
+      </div>
+
+      <div class="grid-two">
+        <!-- 到期复习主动提醒 -->
+        <div class="card">
+          <h3 class="sub-title">📣 家长微信周报 &amp; 到期复习提醒</h3>
+          <p class="card-desc">无需等孩子自觉打开软件，一键复制发给家长，或直连企业微信/钉钉 Webhook 自动推送。</p>
+          <textarea id="parent-wechat-text" class="textarea" rows="6" readonly></textarea>
+          <div class="form-footer">
+            <button class="btn btn-outline" onclick="copyWechatSummary()">📋 一键复制微信文案</button>
+            <button class="btn btn-primary" onclick="pushParentReminder()">📨 推送提醒通知</button>
+          </div>
+        </div>
+
+        <!-- 真人月度诊断展示位 (P2) -->
+        <div class="card">
+          <h3 class="sub-title">🎙️ 真人老师月度诊断报告（3~5 分钟私教把关）</h3>
+          <p class="card-desc">每月底由真人老师结合月度错题数据录制语音或撰写诊断建议，强化私教信任背书。</p>
+          <div id="parent-diagnoses-list" class="logs-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: 老师 / 主理人端（省备课、给面子、防薅羊毛） ==================== -->
+    <section id="tab-teacher" class="tab-panel">
+      <div class="grid-two" style="margin-bottom:18px;">
+        <!-- 自定义老师抬头（贴牌） -->
+        <div class="card">
+          <h3 class="sub-title">🏷️ 自定义老师抬头（B2B2C 贴牌配置）</h3>
+          <p class="card-desc">配置后将自动印在每周 A4 错题巩固卷与家长周报顶部。</p>
+          <div class="form-group">
+            <label class="label-sm">老师称呼 / 工作室名</label>
+            <input id="t-name" class="input full-width" placeholder="例如：王老师" />
+          </div>
+          <div class="form-group">
+            <label class="label-sm">错题巩固卷专属抬头</label>
+            <input id="t-brand-title" class="input full-width" placeholder="例如：王老师专属 · 初中数学本周突破卷" />
+          </div>
+          <div class="form-footer">
+            <button class="btn btn-primary" onclick="saveTeacherBranding()">保存贴牌抬头</button>
+          </div>
+        </div>
+
+        <!-- 新增学生席位（按席位管理防薅羊毛） -->
+        <div class="card">
+          <h3 class="sub-title">🎫 新增学生席位（独立错题库 + 月度额度风控）</h3>
+          <div class="grid-two">
+            <div class="form-group">
+              <label class="label-sm">学生姓名</label>
+              <input id="new-stu-name" class="input full-width" placeholder="例如：张同学" />
+            </div>
+            <div class="form-group">
+              <label class="label-sm">年级</label>
+              <select id="new-stu-grade" class="select full-width">
+                <option value="初一">初一</option>
+                <option value="初二">初二</option>
+                <option value="初三" selected>初三</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-two">
+            <div class="form-group">
+              <label class="label-sm">月度题量上限（锁死成本）</label>
+              <input id="new-stu-quota" type="number" class="input full-width" value="150" min="10" max="1000" />
+            </div>
+            <div class="form-group">
+              <label class="label-sm">席位到期日</label>
+              <input id="new-stu-expire" type="date" class="input full-width" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="label-sm">家长微信/推送 Webhook（选填）</label>
+            <input id="new-stu-webhook" class="input full-width" placeholder="企业微信/钉钉机器人 Webhook URL（选填）" />
+          </div>
+          <div class="form-footer">
+            <button class="btn btn-emerald" onclick="createStudentSeat()">＋ 开通学生席位</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3 分钟课前备课看板 -->
+      <div class="card">
         <div class="stage-header">
           <div>
-            <span class="stage-tag" id="review-mode-tag">原题重做</span>
-            <h3 class="card-title" id="review-card-kp">知识点复习</h3>
+            <span class="stage-tag tag-purple">3 分钟课前备课看板</span>
+            <h2 class="card-title">按学生查看本周卡壳 Top 3 知识点、最顽固 3 道错题与成本用量</h2>
           </div>
-          <button class="btn btn-ghost btn-sm" onclick="closeActiveReview()">收起</button>
+          <div class="quota-pill" id="teacher-total-cost">本月预估总 API 成本：¥0.00</div>
         </div>
-
-        <div id="review-question-display" class="math-content review-question-box"></div>
-        <div id="review-hint-box" class="notice-info" style="margin:10px 0;"></div>
-
-        <div class="math-toolbar">
-          <span class="muted-sm">快捷符号：</span>
-          <button type="button" class="sym-btn" onclick="insertSymbol('review-answer-input', '≠')">≠</button>
-          <button type="button" class="sym-btn" onclick="insertSymbol('review-answer-input', '≥')">≥</button>
-          <button type="button" class="sym-btn" onclick="insertSymbol('review-answer-input', '≤')">≤</button>
-          <button type="button" class="sym-btn" onclick="insertSymbol('review-answer-input', '±')">±</button>
-          <button type="button" class="sym-btn" onclick="insertSymbol('review-answer-input', '√')">√</button>
-        </div>
-
-        <textarea id="review-answer-input" class="textarea" rows="3" placeholder="写出你的复习作答（尽量写出关键条件和最终答案）..."></textarea>
-        <div class="form-footer">
-          <button class="btn btn-primary" id="btn-submit-review" onclick="submitReviewAnswer()">提交复习作答并更新掌握度</button>
-        </div>
-
-        <div id="review-result-box" class="hidden" style="margin-top:14px;"></div>
-      </div>
-
-      <!-- 到期错题队列 -->
-      <div class="card">
-        <h3 class="sub-title">📌 本期到期应复习错题（按薄弱程度优先排序）</h3>
-        <div id="due-mistakes-list" class="mistakes-grid"></div>
-      </div>
-
-      <!-- 历史复习记录 -->
-      <div class="card" style="margin-top:18px;">
-        <h3 class="sub-title">📜 最近复习追踪记录</h3>
-        <div id="review-logs-list" class="logs-list"></div>
+        <div id="teacher-students-board" class="prep-board"></div>
       </div>
     </section>
   </main>
 
-  <!-- ==================== 模型与复习设置弹窗 ==================== -->
+  <!-- ==================== 三插槽模型与风控设置弹窗 ==================== -->
   <div id="settings-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h3>⚙️ 大模型 API 与复习周期设置</h3>
+        <h3>⚙️ 三插槽模型路由 &amp; 成本风控设置（v2）</h3>
         <button class="btn btn-ghost btn-sm" onclick="closeSettingsModal()">✕</button>
       </div>
-
       <div class="modal-body">
-        <div class="notice-info" style="margin-bottom:14px;">
-          💡 <strong>提示</strong>：不填 API Key 时自动运行在「免费演示模式」，可体验全部 7 步闭环；填入<strong>阿里云百炼（通义千问）</strong>等国产模型 Key 后即可解锁真实拍照识图与任意初中题目辅导！
-        </div>
-
-        <label class="label-sm">选择模型厂商预设</label>
-        <select id="set-provider" class="select full-width" onchange="onProviderPresetChange()"></select>
-
-        <div class="form-group">
-          <label class="label-sm">文本推理模型 API Key <span id="set-text-key-status" class="muted-sm"></span></label>
-          <input id="set-text-key" type="password" class="input full-width" placeholder="粘贴你的 sk-... 密钥（留空则保留原密钥）" />
+        <div class="notice-info" style="margin-bottom:12px;">
+          💡 <strong>架构说明</strong>：不填 API Key 时自动运行在免费演示模式。填写真实 Key 后按三插槽自动分流，所有深度模型均设 <code>max_tokens</code> 硬封顶，单学生月度 API 成本可控制在 15~20 元内。
         </div>
 
         <div class="grid-two">
           <div class="form-group">
-            <label class="label-sm">文本接口 Base URL</label>
-            <input id="set-text-url" class="input full-width" />
+            <label class="label-sm">国产/海外厂商预设</label>
+            <select id="set-provider" class="select full-width" onchange="onProviderPresetChange()"></select>
           </div>
           <div class="form-group">
-            <label class="label-sm">文本推理模型名</label>
-            <input id="set-text-model" class="input full-width" />
+            <label class="label-sm">统一 API Key（单厂商一键填给三个插槽，留空则保留原 Key）</label>
+            <input id="set-shared-key" type="password" class="input full-width" placeholder="粘贴 sk-... 一键填入三个插槽" />
           </div>
         </div>
 
-        <div class="form-group">
-          <label class="label-sm">多模态视觉识图 API Key（若与上方同厂商如阿里云百炼，留空即可自动复用）</label>
-          <input id="set-vision-key" type="password" class="input full-width" placeholder="留空自动复用文本 API Key" />
+        <div class="slots-grid">
+          <div class="slot-box">
+            <div class="slot-title">⚡ PRE_CHECK_MODEL <span class="muted-sm" id="slot-pre_check-status"></span></div>
+            <div class="muted-sm" style="margin-bottom:6px;">阶段 0：1~2 秒提字 + 判图 + 难度分级</div>
+            <input id="slot-pre_check-url" class="input full-width" placeholder="Base URL" style="margin-bottom:6px;" />
+            <div class="grid-two">
+              <input id="slot-pre_check-model" class="input full-width" placeholder="模型名" />
+              <input id="slot-pre_check-max" type="number" class="input full-width" placeholder="max_tokens" />
+            </div>
+            <input id="slot-pre_check-key" type="password" class="input full-width" placeholder="单独覆盖 Key（可选）" style="margin-top:6px;" />
+          </div>
+
+          <div class="slot-box">
+            <div class="slot-title">🧠 BLUEPRINT_MODEL <span class="muted-sm" id="slot-blueprint-status"></span></div>
+            <div class="muted-sm" style="margin-bottom:6px;">阶段 1：看图深度推演 + 隐藏蓝图（压轴封顶 18k）</div>
+            <input id="slot-blueprint-url" class="input full-width" placeholder="Base URL" style="margin-bottom:6px;" />
+            <div class="grid-two">
+              <input id="slot-blueprint-model" class="input full-width" placeholder="模型名" />
+              <input id="slot-blueprint-max" type="number" class="input full-width" placeholder="max_tokens" />
+            </div>
+            <input id="slot-blueprint-key" type="password" class="input full-width" placeholder="单独覆盖 Key（可选）" style="margin-top:6px;" />
+          </div>
+
+          <div class="slot-box">
+            <div class="slot-title">💬 TUTOR_MODEL <span class="muted-sm" id="slot-tutor-status"></span></div>
+            <div class="muted-sm" style="margin-bottom:6px;">阶段 2~4：启发对话 / 独立裁判 / 错题打标</div>
+            <input id="slot-tutor-url" class="input full-width" placeholder="Base URL" style="margin-bottom:6px;" />
+            <div class="grid-two">
+              <input id="slot-tutor-model" class="input full-width" placeholder="模型名" />
+              <input id="slot-tutor-max" type="number" class="input full-width" placeholder="max_tokens" />
+            </div>
+            <input id="slot-tutor-key" type="password" class="input full-width" placeholder="单独覆盖 Key（可选）" style="margin-top:6px;" />
+          </div>
         </div>
 
-        <div class="grid-two">
+        <div class="grid-two" style="margin-top:12px;">
           <div class="form-group">
-            <label class="label-sm">视觉接口 Base URL</label>
-            <input id="set-vision-url" class="input full-width" />
+            <label class="label-sm">遗忘曲线复习策略</label>
+            <select id="set-review-strategy" class="select full-width">
+              <option value="srs_2_7_21">分级间隔（2天 → 7天 → 21天，再错重置 2 天）</option>
+              <option value="ebbinghaus">艾宾浩斯（2 → 4 → 7 → 15 → 30 天）</option>
+            </select>
           </div>
           <div class="form-group">
-            <label class="label-sm">视觉识图模型名</label>
-            <input id="set-vision-model" class="input full-width" />
+            <label class="label-sm">默认家长提醒 Webhook（选填，企微/钉钉）</label>
+            <input id="set-webhook" class="input full-width" placeholder="https://qyapi.weixin.qq.com/..." />
           </div>
-        </div>
-
-        <div class="form-group">
-          <label class="label-sm">错题自动推送复习策略</label>
-          <select id="set-review-strategy" class="select full-width">
-            <option value="half_month">半月 / 月度复习模式（15天 → 30天 → 60天，答错7天回炉）</option>
-            <option value="ebbinghaus">艾宾浩斯遗忘曲线（3天 → 7天 → 15天 → 30天，答错3天回炉）</option>
-          </select>
         </div>
 
         <div id="settings-test-result" class="hidden" style="margin-top:10px;"></div>
       </div>
-
       <div class="modal-footer">
         <button class="btn btn-outline" onclick="clearApiKeysToDemo()">切回免费演示模式</button>
         <div style="display:flex; gap:8px;">
-          <button class="btn btn-outline" onclick="testSettingsConnection()">测试连接</button>
+          <button class="btn btn-outline" onclick="testSettingsConnection()">测试三插槽连通性</button>
           <button class="btn btn-primary" onclick="saveSettings()">保存并立即生效</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 全局 Loading 遮罩 & Toast -->
+  <!-- ==================== 老师发布月度真人诊断弹窗 ==================== -->
+  <div id="diagnosis-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🎙️ 发布月度真人诊断（展示在家长端）</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeDiagnosisModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="diag-student-id" />
+        <div class="form-group">
+          <label class="label-sm">学生</label>
+          <input id="diag-student-name" class="input full-width" readonly />
+        </div>
+        <div class="form-group">
+          <label class="label-sm">诊断月份</label>
+          <input id="diag-month" class="input full-width" placeholder="例如：2026-12" />
+        </div>
+        <div class="form-group">
+          <label class="label-sm">文字诊断要点（给家长的下月提分建议）</label>
+          <textarea id="diag-content" class="textarea" rows="4" placeholder="例如：本月一元二次方程隐含条件已基本过关，下月重点突破二次函数面积与分类讨论..."></textarea>
+        </div>
+        <div class="form-group">
+          <label class="label-sm">上传 3~5 分钟真人语音诊断（选填，支持 MP3/M4A/WAV）</label>
+          <input id="diag-audio" type="file" accept="audio/*" class="input full-width" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="closeDiagnosisModal()">取消</button>
+        <button class="btn btn-primary" onclick="submitMonthlyDiagnosis()">发布到家长端</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全局 Loading & Toast -->
   <div id="loading-overlay" class="loading-overlay hidden">
     <div class="loading-box">
       <div class="spinner"></div>
-      <div id="loading-text">AI 老师正在认真思考与验算中...</div>
+      <div id="loading-text">AI 私教正在处理中...</div>
     </div>
   </div>
   <div id="toast-box" class="toast-box"></div>
