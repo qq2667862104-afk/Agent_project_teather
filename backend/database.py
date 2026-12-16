@@ -15,12 +15,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterator, List, Optional
 
+from backend.auth import generate_parent_token, hash_password
 from backend.config import DB_PATH, config
 from backend.knowledge_base import normalize_error_reason
 
@@ -68,11 +70,21 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS admins (
+    id              TEXT PRIMARY KEY,
+    username        TEXT UNIQUE NOT NULL,
+    name            TEXT NOT NULL,
+    password_hash   TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS teachers (
     id              TEXT PRIMARY KEY,
     name            TEXT NOT NULL,
     brand_title     TEXT DEFAULT '',
     phone           TEXT DEFAULT '',
+    password_hash   TEXT DEFAULT '',
+    is_active       INTEGER DEFAULT 1,
     created_at      TEXT NOT NULL
 );
 
@@ -81,6 +93,10 @@ CREATE TABLE IF NOT EXISTS students (
     teacher_id      TEXT REFERENCES teachers(id),
     name            TEXT NOT NULL,
     grade           TEXT DEFAULT '初二',
+    phone           TEXT DEFAULT '',
+    password_hash   TEXT DEFAULT '',
+    parent_token    TEXT DEFAULT '',
+    is_active       INTEGER DEFAULT 1,
     parent_contact  TEXT DEFAULT '',
     parent_webhook  TEXT DEFAULT '',
     monthly_quota   INTEGER DEFAULT 150,
@@ -217,39 +233,93 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     )
 
 
+def _ensure_auth_columns(conn: sqlite3.Connection) -> None:
+    """平滑升级旧版 v2.0 数据库：补齐密码、手机号、家长专属链接与启停字段。"""
+    t_cols = set(_table_columns(conn, "teachers"))
+    if "password_hash" not in t_cols:
+        conn.execute("ALTER TABLE teachers ADD COLUMN password_hash TEXT DEFAULT ''")
+    if "is_active" not in t_cols:
+        conn.execute("ALTER TABLE teachers ADD COLUMN is_active INTEGER DEFAULT 1")
+
+    s_cols = set(_table_columns(conn, "students"))
+    if "phone" not in s_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN phone TEXT DEFAULT ''")
+    if "password_hash" not in s_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN password_hash TEXT DEFAULT ''")
+    if "parent_token" not in s_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN parent_token TEXT DEFAULT ''")
+    if "is_active" not in s_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN is_active INTEGER DEFAULT 1")
+
+
 def init_db() -> None:
-    """初始化 v2 表结构，并自动迁移 v1 数据（旧会话表改名保留，旧错题迁入新错题库）。"""
+    """初始化 v2 表结构，并自动迁移 v1 / v2.0 数据。"""
     with get_conn() as conn:
-        # v1 的 sessions 表结构不同：改名保留，避免冲突
         if _table_exists(conn, "sessions") and "student_id" not in _table_columns(conn, "sessions"):
             conn.execute("ALTER TABLE sessions RENAME TO sessions_v1_legacy")
         if _table_exists(conn, "review_logs") and "question_id" not in _table_columns(conn, "review_logs"):
             conn.execute("ALTER TABLE review_logs RENAME TO review_logs_v1_legacy")
         conn.executescript(SCHEMA_SQL)
+        _ensure_auth_columns(conn)
     ensure_default_tenant()
     _migrate_v1_mistakes()
 
 
 def ensure_default_tenant() -> None:
-    """阶段一（自用验证）：自动创建一个默认老师与一个默认学生席位，开箱即用。"""
+    """初始化默认管理员、默认老师（13900000001 / teacher123）与默认学生（13800000001 / student123）。"""
+    admin_user = os.getenv("ADMIN_USERNAME", "admin").strip() or "admin"
+    admin_pwd = os.getenv("ADMIN_PASSWORD", "admin123").strip() or "admin123"
     with get_conn() as conn:
-        t = conn.execute("SELECT id FROM teachers ORDER BY created_at LIMIT 1").fetchone()
+        if not conn.execute("SELECT id FROM admins LIMIT 1").fetchone():
+            conn.execute(
+                "INSERT INTO admins (id, username, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                (new_id(), admin_user, "平台主理人（管理员）", hash_password(admin_pwd), now_iso()),
+            )
+
+        t = conn.execute("SELECT id, phone, password_hash FROM teachers ORDER BY created_at LIMIT 1").fetchone()
         if t:
             teacher_id = t["id"]
+            if not (t["phone"] or "").strip():
+                conn.execute("UPDATE teachers SET phone = ? WHERE id = ?", ("13900000001", teacher_id))
+            if not (t["password_hash"] or "").strip():
+                conn.execute("UPDATE teachers SET password_hash = ? WHERE id = ?", (hash_password("teacher123"), teacher_id))
         else:
             teacher_id = new_id()
             conn.execute(
-                "INSERT INTO teachers (id, name, brand_title, phone, created_at) VALUES (?, ?, ?, ?, ?)",
-                (teacher_id, "王老师", "王老师专属 · 初中数学本周突破卷", "", now_iso()),
+                "INSERT INTO teachers (id, name, brand_title, phone, password_hash, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (teacher_id, "王老师", "王老师专属 · 初中数学本周突破卷", "13900000001", hash_password("teacher123"), now_iso()),
             )
-        s = conn.execute("SELECT id FROM students LIMIT 1").fetchone()
-        if not s:
+
+        students = conn.execute("SELECT id, phone, password_hash, parent_token FROM students ORDER BY created_at").fetchall()
+        if not students:
             expire = (datetime.now() + timedelta(days=365)).date().isoformat()
             conn.execute(
-                """INSERT INTO students (id, teacher_id, name, grade, parent_contact, parent_webhook,
-                   monthly_quota, expire_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (new_id(), teacher_id, "小明（示例学生）", "初三", "", "", config.default_monthly_quota, expire, now_iso()),
+                """INSERT INTO students (id, teacher_id, name, grade, phone, password_hash, parent_token, is_active,
+                   parent_contact, parent_webhook, monthly_quota, expire_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
+                (
+                    new_id(),
+                    teacher_id,
+                    "小明（示例学生）",
+                    "初三",
+                    "13800000001",
+                    hash_password("student123"),
+                    generate_parent_token(),
+                    "",
+                    "",
+                    config.default_monthly_quota,
+                    expire,
+                    now_iso(),
+                ),
             )
+        else:
+            for idx, s in enumerate(students, start=1):
+                if not (s["phone"] or "").strip():
+                    conn.execute("UPDATE students SET phone = ? WHERE id = ?", (f"138000000{idx:02d}", s["id"]))
+                if not (s["password_hash"] or "").strip():
+                    conn.execute("UPDATE students SET password_hash = ? WHERE id = ?", (hash_password("student123"), s["id"]))
+                if not (s["parent_token"] or "").strip():
+                    conn.execute("UPDATE students SET parent_token = ? WHERE id = ?", (generate_parent_token(), s["id"]))
 
 
 def _migrate_v1_mistakes() -> None:
@@ -314,7 +384,7 @@ def _row_to_dict(table: str, row: Optional[sqlite3.Row]) -> Optional[Dict[str, A
                 data[key] = json.loads(raw) if raw else empty
             except Exception:
                 data[key] = empty
-    for flag in ("has_diagram", "is_correct"):
+    for flag in ("has_diagram", "is_correct", "is_active"):
         if flag in data and data[flag] is not None:
             data[flag] = bool(data[flag])
     return data
@@ -365,8 +435,21 @@ def _query(table: str, sql: str, params: tuple | list = ()) -> List[Dict[str, An
 
 
 # =========================================================
-# 老师 / 学生席位
+# 管理员 / 老师 / 学生席位（多角色账号）
 # =========================================================
+
+
+def get_admin(admin_id: str) -> Optional[Dict[str, Any]]:
+    return _get("admins", admin_id)
+
+
+def get_admin_by_username(username: str) -> Optional[Dict[str, Any]]:
+    rows = _query("admins", "SELECT * FROM admins WHERE username = ?", (username.strip(),))
+    return rows[0] if rows else None
+
+
+def update_admin_password(admin_id: str, new_password: str) -> None:
+    _update("admins", admin_id, {"password_hash": hash_password(new_password)})
 
 
 def list_teachers() -> List[Dict[str, Any]]:
@@ -377,12 +460,50 @@ def get_teacher(teacher_id: str) -> Optional[Dict[str, Any]]:
     return _get("teachers", teacher_id)
 
 
+def get_teacher_by_phone(phone: str) -> Optional[Dict[str, Any]]:
+    rows = _query("teachers", "SELECT * FROM teachers WHERE phone = ?", (phone.strip(),))
+    return rows[0] if rows else None
+
+
 def default_teacher() -> Dict[str, Any]:
     return list_teachers()[0]
 
 
+def create_teacher(data: Dict[str, Any]) -> Dict[str, Any]:
+    phone = (data.get("phone") or "").strip()
+    if not phone:
+        raise ValueError("老师登录手机号不能为空")
+    if get_teacher_by_phone(phone):
+        raise ValueError(f"手机号 {phone} 已注册为老师账号")
+    pwd = (data.get("password") or "").strip() or "teacher123"
+    tid = new_id()
+    name = (data.get("name") or "新老师").strip()
+    _insert(
+        "teachers",
+        {
+            "id": tid,
+            "name": name,
+            "brand_title": (data.get("brand_title") or f"{name}专属 · 初中数学本周突破卷").strip(),
+            "phone": phone,
+            "password_hash": hash_password(pwd),
+            "is_active": 1,
+            "created_at": now_iso(),
+        },
+    )
+    return get_teacher(tid)  # type: ignore[return-value]
+
+
 def update_teacher(teacher_id: str, **fields: Any) -> Dict[str, Any]:
-    allowed = {k: v for k, v in fields.items() if k in ("name", "brand_title", "phone") and v is not None}
+    allowed: Dict[str, Any] = {}
+    for k in ("name", "brand_title", "phone", "is_active"):
+        if k in fields and fields[k] is not None:
+            allowed[k] = fields[k]
+    if allowed.get("phone"):
+        existing = get_teacher_by_phone(str(allowed["phone"]))
+        if existing and existing["id"] != teacher_id:
+            raise ValueError(f"手机号 {allowed['phone']} 已被其他老师占用")
+    if fields.get("password"):
+        allowed["password_hash"] = hash_password(str(fields["password"]).strip())
     _update("teachers", teacher_id, allowed)
     return get_teacher(teacher_id)  # type: ignore[return-value]
 
@@ -397,7 +518,25 @@ def get_student(student_id: str) -> Optional[Dict[str, Any]]:
     return _get("students", student_id)
 
 
+def get_student_by_phone(phone: str) -> Optional[Dict[str, Any]]:
+    rows = _query("students", "SELECT * FROM students WHERE phone = ?", (phone.strip(),))
+    return rows[0] if rows else None
+
+
+def get_student_by_parent_token(token: str) -> Optional[Dict[str, Any]]:
+    if not token:
+        return None
+    rows = _query("students", "SELECT * FROM students WHERE parent_token = ?", (token.strip(),))
+    return rows[0] if rows else None
+
+
 def create_student(data: Dict[str, Any]) -> Dict[str, Any]:
+    phone = (data.get("phone") or "").strip()
+    if not phone:
+        raise ValueError("学生登录手机号不能为空")
+    if get_student_by_phone(phone):
+        raise ValueError(f"手机号 {phone} 已存在学生账号，请勿重复开通")
+    pwd = (data.get("password") or "").strip() or "student123"
     sid = new_id()
     expire = data.get("expire_at") or (datetime.now() + timedelta(days=31)).date().isoformat()
     _insert(
@@ -405,8 +544,12 @@ def create_student(data: Dict[str, Any]) -> Dict[str, Any]:
         {
             "id": sid,
             "teacher_id": data.get("teacher_id") or default_teacher()["id"],
-            "name": data.get("name") or "新学生",
+            "name": (data.get("name") or "新学生").strip(),
             "grade": data.get("grade") or "初二",
+            "phone": phone,
+            "password_hash": hash_password(pwd),
+            "parent_token": generate_parent_token(),
+            "is_active": 1,
             "parent_contact": data.get("parent_contact") or "",
             "parent_webhook": data.get("parent_webhook") or "",
             "monthly_quota": int(data.get("monthly_quota") or config.default_monthly_quota),
@@ -418,8 +561,17 @@ def create_student(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def update_student(student_id: str, **fields: Any) -> Dict[str, Any]:
-    keys = ("name", "grade", "parent_contact", "parent_webhook", "monthly_quota", "expire_at")
-    _update("students", student_id, {k: v for k, v in fields.items() if k in keys and v is not None})
+    keys = ("name", "grade", "phone", "parent_contact", "parent_webhook", "monthly_quota", "expire_at", "is_active")
+    allowed = {k: v for k, v in fields.items() if k in keys and v is not None}
+    if allowed.get("phone"):
+        existing = get_student_by_phone(str(allowed["phone"]))
+        if existing and existing["id"] != student_id:
+            raise ValueError(f"手机号 {allowed['phone']} 已被其他学生占用")
+    if fields.get("password"):
+        allowed["password_hash"] = hash_password(str(fields["password"]).strip())
+    if fields.get("rotate_parent_token"):
+        allowed["parent_token"] = generate_parent_token()
+    _update("students", student_id, allowed)
     return get_student(student_id)  # type: ignore[return-value]
 
 

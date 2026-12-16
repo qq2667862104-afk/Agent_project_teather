@@ -1,6 +1,10 @@
 /* 数智伴学 v2.0 前端交互逻辑：框选裁题 + 五阶段防泄题状态机 + 家长周报与 A4 巩固卷 + 老师备课看板 */
 
 const state = {
+  user: null, // {role: 'student'|'teacher'|'admin', id, name, phone, ...}
+  loginRole: "student",
+  parentPortalToken: "", // 仅在 /p/{token} 免登家长页时非空
+  isDemoMode: true,
   config: null,
   presets: {},
   teacher: null,
@@ -11,11 +15,10 @@ const state = {
   archivedQuestion: null,
   activeReview: null,
   tutorTimerHandle: null,
-  // 拍照框选裁题状态
   crop: {
     image: null,
     rotation: 0,
-    rect: null, // {x, y, w, h} in canvas CSS/internal coords
+    rect: null,
     dragging: false,
     startX: 0,
     startY: 0,
@@ -36,6 +39,9 @@ const ROUTE_LABELS = {
 async function api(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !url.includes("/api/auth/") && !state.parentPortalToken) {
+    showAuthScreen();
+  }
   if (!res.ok) throw new Error(data.detail || `请求失败 (${res.status})`);
   return data;
 }
@@ -125,31 +131,205 @@ function fmtMMSS(sec) {
 }
 
 // =========================================================
-// 初始化 & 学生席位切换
+// 多角色登录 / 退出 / 改密 / 家长免登专属页初始化
 // =========================================================
 
 let uploadHandlersBound = false;
 
+async function initApp() {
+  // 1. 识别家长免登专属链接：/p/{parent_token}
+  const m = window.location.pathname.match(/^\/p\/([^/]+)/);
+  if (m && m[1]) {
+    state.parentPortalToken = decodeURIComponent(m[1]);
+    await enterParentPortalMode();
+    return;
+  }
+
+  // 2. 检查当前登录会话
+  try {
+    const me = await api("/api/auth/me");
+    state.isDemoMode = Boolean(me.is_demo_mode);
+    if (!me.authenticated || !me.user) {
+      showAuthScreen();
+      return;
+    }
+    state.user = me.user;
+    showAuthenticatedShell();
+    await bootstrap(false);
+  } catch (err) {
+    showAuthScreen();
+  }
+}
+
+function showAuthScreen() {
+  stopTutorTimer();
+  state.user = null;
+  document.getElementById("auth-screen").classList.remove("hidden");
+  document.getElementById("app-shell").classList.add("hidden");
+  document.getElementById("parent-portal-bar").classList.add("hidden");
+}
+
+function selectLoginRole(role) {
+  state.loginRole = role;
+  document.querySelectorAll("#login-role-tabs .role-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.role === role);
+  });
+  const label = document.getElementById("login-account-label");
+  const input = document.getElementById("login-account");
+  if (role === "student") {
+    label.textContent = "学生手机号";
+    input.placeholder = "请输入注册手机号（如 13800000001）";
+  } else if (role === "teacher") {
+    label.textContent = "老师手机号";
+    input.placeholder = "请输入老师手机号（如 13900000001）";
+  } else {
+    label.textContent = "管理员账号";
+    input.placeholder = "请输入管理员用户名（如 admin）";
+  }
+  document.getElementById("login-error").classList.add("hidden");
+}
+
+function fillDemoCreds(role, account, pwd) {
+  selectLoginRole(role);
+  document.getElementById("login-account").value = account;
+  document.getElementById("login-password").value = pwd;
+}
+
+async function handleLoginSubmit(e) {
+  e.preventDefault();
+  const account = document.getElementById("login-account").value.trim();
+  const password = document.getElementById("login-password").value;
+  const errEl = document.getElementById("login-error");
+  errEl.classList.add("hidden");
+
+  showLoading("正在验证身份...");
+  try {
+    const res = await api("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: state.loginRole, account, password }),
+    });
+    state.user = res.user;
+    state.activeStudentId = "";
+    state.session = null;
+    document.getElementById("login-password").value = "";
+    showAuthenticatedShell();
+    await bootstrap(false);
+    toast(`欢迎回来，${res.user.name}！`, "success");
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  } finally {
+    hideLoading();
+  }
+}
+
+async function handleLogout() {
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+  } catch (_) {}
+  state.activeStudentId = "";
+  state.session = null;
+  showAuthScreen();
+  toast("已安全退出登录", "info");
+}
+
+function openChangePasswordModal() {
+  document.getElementById("pwd-old").value = "";
+  document.getElementById("pwd-new").value = "";
+  document.getElementById("password-modal").classList.remove("hidden");
+}
+
+function closeChangePasswordModal() {
+  document.getElementById("password-modal").classList.add("hidden");
+}
+
+async function submitChangePassword() {
+  const old_password = document.getElementById("pwd-old").value;
+  const new_password = document.getElementById("pwd-new").value.trim();
+  if (!old_password || new_password.length < 6) {
+    return toast("请输入原密码与不少于 6 位的新密码", "error");
+  }
+  try {
+    await api("/api/auth/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old_password, new_password }),
+    });
+    toast("密码修改成功！下次登录请使用新密码。", "success");
+    closeChangePasswordModal();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function showAuthenticatedShell() {
+  const role = state.user?.role || "student";
+  document.getElementById("auth-screen").classList.add("hidden");
+  document.getElementById("parent-portal-bar").classList.add("hidden");
+  document.getElementById("main-topbar").classList.remove("hidden");
+  document.getElementById("app-shell").classList.remove("hidden");
+
+  const roleLabels = { student: "学生端", teacher: "老师端", admin: "管理员端" };
+  document.getElementById("topbar-role-badge").textContent = roleLabels[role] || "v2.1";
+  document.getElementById("topbar-user-name").textContent = `${state.user.name}`;
+
+  // 严格按角色裁剪导航栏与控件
+  document.querySelectorAll("#main-nav-tabs .nav-tab").forEach((btn) => {
+    const allowed = (btn.dataset.roles || "").split(",");
+    btn.classList.toggle("hidden", !allowed.includes(role));
+  });
+
+  const isAdmin = role === "admin";
+  const isStaff = role === "teacher" || role === "admin";
+  document.getElementById("student-switcher").classList.toggle("hidden", !isStaff);
+  document.getElementById("mode-chip").classList.toggle("hidden", !isAdmin);
+  document.getElementById("btn-admin-settings").classList.toggle("hidden", !isAdmin);
+  document.getElementById("review-time-machine").classList.toggle("hidden", !isAdmin);
+  document.getElementById("btn-summary-timetravel").classList.toggle("hidden", !isAdmin);
+  document.getElementById("btn-summary-parent").classList.toggle("hidden", !isStaff);
+  document.getElementById("due-banner-paper-btn").classList.toggle("hidden", !isStaff);
+  document.getElementById("teacher-total-cost").classList.toggle("hidden", !isAdmin);
+  document.getElementById("parent-wechat-card").classList.remove("hidden");
+}
+
+function switchToDefaultRoleTab() {
+  const role = state.user?.role || "student";
+  if (role === "admin") switchTab("admin");
+  else if (role === "teacher") switchTab("teacher");
+  else switchTab("study");
+}
+
+async function enterParentPortalMode() {
+  document.getElementById("auth-screen").classList.add("hidden");
+  document.getElementById("main-topbar").classList.add("hidden");
+  document.getElementById("due-banner").classList.add("hidden");
+  document.getElementById("parent-portal-bar").classList.remove("hidden");
+  document.getElementById("app-shell").classList.remove("hidden");
+  document.getElementById("parent-wechat-card").classList.add("hidden");
+
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-parent"));
+  await loadParentTab();
+}
+
 async function bootstrap(keepTab = false) {
   try {
-    const urlParams = new URLSearchParams(window.location.search);
-    if (!state.activeStudentId && urlParams.get("student")) {
-      state.activeStudentId = urlParams.get("student");
-    }
     const q = state.activeStudentId ? `?student_id=${encodeURIComponent(state.activeStudentId)}` : "";
     const data = await api(`/api/bootstrap${q}`);
-    state.config = data.config;
-    state.presets = data.config.presets || {};
+    state.user = data.user || state.user;
+    state.isDemoMode = Boolean(data.is_demo_mode);
+    state.config = data.config || null;
+    state.presets = data.config?.presets || {};
     state.teacher = data.teacher;
     state.students = data.students || [];
-    state.activeStudentId = data.active_student_id;
+    state.activeStudentId = data.active_student_id || "";
     state.errorReasonTags = data.error_reason_tags || [];
 
     if (data.teacher?.brand_title) {
       document.getElementById("topbar-brand-sub").textContent = data.teacher.brand_title;
     }
     renderStudentSwitcher();
-    updateModeChip();
+    if (state.user?.role === "admin") updateModeChip();
     renderSampleProblems(data.sample_problems || []);
     renderRecentSessions(data.recent_sessions || []);
     populateErrorReasonFilter();
@@ -159,8 +339,8 @@ async function bootstrap(keepTab = false) {
       initUploadAndCropHandlers();
       uploadHandlersBound = true;
     }
-    if (!keepTab && urlParams.get("tab")) {
-      switchTab(urlParams.get("tab"));
+    if (!keepTab) {
+      switchToDefaultRoleTab();
     }
   } catch (err) {
     toast(`初始化失败：${err.message}`, "error");
@@ -233,6 +413,7 @@ function switchTab(tabName) {
   if (tabName === "review") loadQuestionsAndReview();
   else if (tabName === "parent") loadParentTab();
   else if (tabName === "teacher") loadTeacherBoard();
+  else if (tabName === "admin") loadAdminOverview();
 }
 
 // =========================================================
@@ -1073,6 +1254,7 @@ async function simulateTimeTravel(addDays, reset) {
     });
     updateAnalyticsBadges(data.analytics);
     if (document.getElementById("tab-review").classList.contains("active")) loadQuestionsAndReview();
+    if (document.getElementById("tab-admin").classList.contains("active")) loadAdminOverview();
     toast(
       reset ? "已重置为真实今天" : `⏱️ 已快进 +${addDays} 天，当前到期复习 ${data.analytics.due_count} 道`,
       data.analytics.due_count > 0 ? "success" : "info"
@@ -1171,10 +1353,23 @@ async function markPaperCheckoff(questionId, isCorrect) {
 
 async function loadParentTab() {
   try {
-    const [report, preview] = await Promise.all([
-      api(`/api/parent/${encodeURIComponent(state.activeStudentId)}/weekly-report`),
-      api(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/preview`),
-    ]);
+    let report;
+    let preview;
+    if (state.parentPortalToken) {
+      const data = await api(`/api/public/parent/${encodeURIComponent(state.parentPortalToken)}/report`);
+      report = data.report;
+      preview = data.paper;
+      const bTitle = report.teacher?.brand_title || `${report.teacher?.name || "老师"} · 家长伴学周报`;
+      document.getElementById("pp-brand-title").textContent = bTitle;
+      document.getElementById("pp-student-sub").textContent =
+        `学生：${report.student.name}（${report.student.grade}）｜ 统计截至 ${report.effective_date}`;
+    } else {
+      if (!state.activeStudentId) return;
+      [report, preview] = await Promise.all([
+        api(`/api/parent/${encodeURIComponent(state.activeStudentId)}/weekly-report`),
+        api(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/preview`),
+      ]);
+    }
 
     const brand = report.teacher?.brand_title || `${report.teacher?.name || "老师"}专属 · 初中数学本周突破卷`;
     document.getElementById("parent-paper-title").textContent = `《${brand}》`;
@@ -1236,7 +1431,15 @@ async function loadParentTab() {
           </div>
           <div class="mistake-footer">
             <span class="stars">${renderStars(q.mastery_level)}</span>
-            <span class="muted-sm">口诀：${escapeHtml(q.mother_model || "")}</span>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span class="muted-sm">口诀：${escapeHtml(q.mother_model || "")}</span>
+              ${
+                state.parentPortalToken
+                  ? `<button class="btn btn-emerald btn-sm" onclick="parentPortalCheckoff('${q.id}', true)">✅ 卷面做对</button>
+                     <button class="btn btn-amber btn-sm" onclick="parentPortalCheckoff('${q.id}', false)">❌ 再错回炉</button>`
+                  : ""
+              }
+            </div>
           </div>
         `;
         stubEl.appendChild(card);
@@ -1271,11 +1474,42 @@ async function loadParentTab() {
 }
 
 function openWeeklyPaperPrint() {
+  if (state.parentPortalToken) {
+    window.open(`/api/public/parent/${encodeURIComponent(state.parentPortalToken)}/paper/print?limit=6`, "_blank");
+    return;
+  }
   window.open(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/print?limit=6`, "_blank");
 }
 
 function downloadWeeklyPaperPdf() {
+  if (state.parentPortalToken) {
+    window.open(`/api/public/parent/${encodeURIComponent(state.parentPortalToken)}/paper/pdf?limit=6`, "_blank");
+    return;
+  }
   window.open(`/api/papers/${encodeURIComponent(state.activeStudentId)}/weekly/pdf?limit=6`, "_blank");
+}
+
+async function parentPortalCheckoff(questionId, isCorrect) {
+  if (!state.parentPortalToken) return;
+  try {
+    const res = await api(
+      `/api/public/parent/${encodeURIComponent(state.parentPortalToken)}/checkoff/${encodeURIComponent(questionId)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_correct: isCorrect }),
+      }
+    );
+    toast(
+      isCorrect
+        ? `✅ 已登记做对！下次复习顺延至 ${res.next_interval_days} 天后（${res.next_review_date}）`
+        : `📌 已登记再错，系统已重置为 2 天后重点回炉！`,
+      isCorrect ? "success" : "info"
+    );
+    loadParentTab();
+  } catch (err) {
+    toast(err.message, "error");
+  }
 }
 
 async function copyWechatSummary() {
@@ -1312,8 +1546,12 @@ async function loadTeacherBoard() {
     state.teacher = data.teacher;
     document.getElementById("t-name").value = data.teacher.name || "";
     document.getElementById("t-brand-title").value = data.teacher.brand_title || "";
-    document.getElementById("teacher-total-cost").textContent =
-      `本月预估总 API 成本：¥${Number(data.total_estimated_cost_rmb || 0).toFixed(2)}（${data.student_count} 个学生席位）`;
+    const isAdmin = state.user?.role === "admin";
+    const costEl = document.getElementById("teacher-total-cost");
+    costEl.classList.toggle("hidden", !isAdmin);
+    if (isAdmin) {
+      costEl.textContent = `本月预估总 API 成本：¥${Number(data.total_estimated_cost_rmb || 0).toFixed(2)}（${data.student_count} 个学生席位）`;
+    }
 
     // 默认席位到期日设为 31 天后
     const expInput = document.getElementById("new-stu-expire");
@@ -1346,15 +1584,20 @@ async function loadTeacherBoard() {
             .join("")
         : `<div class="muted-sm">暂无错题，学生完成伴学后自动汇总至此。</div>`;
 
+      const costPart = isAdmin ? ` ｜ 本月预估 API 成本 ¥${Number(item.estimated_cost_rmb || 0).toFixed(2)}` : "";
+      const pLink = item.parent_link || "";
       card.innerHTML = `
         <div class="prep-header">
           <div>
             <strong style="font-size:16px;">${escapeHtml(s.name)}</strong>
             <span class="tag tag-grade">${escapeHtml(s.grade)}</span>
-            <div class="muted-sm">有效期至 ${escapeHtml((s.expire_at || "长期").slice(0, 10))} ｜ 本月预估 API 成本 ¥${Number(item.estimated_cost_rmb || 0).toFixed(2)}</div>
+            <span class="tag">📱 ${escapeHtml(s.phone || "未绑手机")}</span>
+            <div class="muted-sm">有效期至 ${escapeHtml((s.expire_at || "长期").slice(0, 10))}${costPart}</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button class="btn btn-outline btn-sm" onclick="switchToStudentFromBoard('${s.id}')">切换视角</button>
+            ${pLink ? `<button class="btn btn-amber btn-sm" onclick="copyTextValue('${escapeHtml(pLink)}', '已复制家长免登专属周报链接，可直接发家长微信！')">🔗 复制家长专属链接</button>` : ""}
+            <button class="btn btn-outline btn-sm" onclick="resetStudentPassword('${s.id}', '${escapeHtml(s.name)}')">🔑 重置密码</button>
+            <button class="btn btn-outline btn-sm" onclick="switchToStudentFromBoard('${s.id}')">周报预览</button>
             <button class="btn btn-primary btn-sm" onclick="openDiagnosisModal('${s.id}', '${escapeHtml(s.name)}')">🎙️ 发月度诊断</button>
             <a class="btn btn-emerald btn-sm" href="/api/papers/${s.id}/weekly/print" target="_blank" style="text-decoration:none;">📄 本周卷</a>
           </div>
@@ -1410,9 +1653,38 @@ async function saveTeacherBranding() {
   }
 }
 
+async function copyTextValue(val, okMsg) {
+  try {
+    await navigator.clipboard.writeText(val);
+    toast(okMsg || "已复制", "success");
+  } catch (_) {
+    window.prompt("请复制以下链接：", val);
+  }
+}
+
+async function resetStudentPassword(studentId, studentName) {
+  const newPwd = window.prompt(`为学生「${studentName}」设置新登录密码（至少 6 位）：`, "student123");
+  if (!newPwd) return;
+  if (newPwd.trim().length < 6) return toast("密码长度不能少于 6 位", "error");
+  try {
+    await api(`/api/students/${studentId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: newPwd.trim() }),
+    });
+    toast(`已重置学生「${studentName}」的登录密码！`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 async function createStudentSeat() {
   const name = document.getElementById("new-stu-name").value.trim();
+  const phone = document.getElementById("new-stu-phone").value.trim();
+  const password = document.getElementById("new-stu-password").value.trim();
   if (!name) return toast("请填写学生姓名", "error");
+  if (!phone) return toast("请填写学生登录手机号", "error");
+  if (password.length < 6) return toast("初始密码不少于 6 位", "error");
   try {
     const stu = await api("/api/students", {
       method: "POST",
@@ -1421,16 +1693,118 @@ async function createStudentSeat() {
         teacher_id: state.teacher?.id || "",
         name,
         grade: document.getElementById("new-stu-grade").value,
+        phone,
+        password,
         monthly_quota: Number(document.getElementById("new-stu-quota").value || 150),
         expire_at: document.getElementById("new-stu-expire").value,
         parent_webhook: document.getElementById("new-stu-webhook").value.trim(),
       }),
     });
     document.getElementById("new-stu-name").value = "";
+    document.getElementById("new-stu-phone").value = "";
     document.getElementById("new-stu-webhook").value = "";
-    toast(`已开通学生席位「${stu.name}」（月度上限 ${stu.monthly_quota} 题）`, "success");
+    toast(`已开通学生席位「${stu.name}」（登录手机：${stu.phone}，家长专属链接已生成）`, "success");
     await bootstrap(true);
     loadTeacherBoard();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// =========================================================
+// TAB 5：平台管理员总控端（仅设计者/超级管理员可见）
+// =========================================================
+
+async function loadAdminOverview() {
+  try {
+    const data = await api("/api/admin/overview");
+    document.getElementById("adm-stat-teachers").textContent = data.teacher_count;
+    document.getElementById("adm-stat-students").textContent = data.student_count;
+    document.getElementById("adm-stat-sessions").textContent = `${data.monthly_sessions} 题`;
+    document.getElementById("adm-stat-cost").textContent = `¥${Number(data.platform_estimated_cost_rmb || 0).toFixed(2)}`;
+    document.getElementById("adm-date-info").textContent =
+      `当前有效日期：${data.effective_date}` + (data.simulated_day_offset > 0 ? `（时光机已快进 +${data.simulated_day_offset} 天）` : "");
+
+    const list = document.getElementById("adm-teachers-list");
+    list.innerHTML = "";
+    data.teachers.forEach((row) => {
+      const t = row.teacher;
+      const active = t.is_active !== false;
+      const card = document.createElement("div");
+      card.className = "prep-student-card";
+      card.innerHTML = `
+        <div class="prep-header">
+          <div>
+            <strong style="font-size:16px;">${escapeHtml(t.name)}</strong>
+            <span class="tag ${active ? "tag-emerald" : "tag-reason"}">${active ? "正常" : "已停用"}</span>
+            <span class="tag">📱 ${escapeHtml(t.phone || "未绑手机")}</span>
+            <div class="muted-sm">贴牌抬头：${escapeHtml(t.brand_title || "未设置")}</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn btn-outline btn-sm" onclick="adminResetTeacherPwd('${t.id}', '${escapeHtml(t.name)}')">🔑 重置密码</button>
+            <button class="btn ${active ? "btn-amber" : "btn-emerald"} btn-sm" onclick="adminToggleTeacher('${t.id}', ${!active})">${active ? "停用" : "启用"}</button>
+          </div>
+        </div>
+        <div class="prep-subcard" style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <span>名下学生：<strong>${row.student_count}</strong> 人</span>
+          <span>本月伴学：<strong>${row.monthly_sessions}</strong> 题</span>
+          <span>累计错题：<strong>${row.total_mistakes}</strong> 道</span>
+          <span>本月预估 API 成本：<strong>¥${Number(row.estimated_cost_rmb || 0).toFixed(2)}</strong></span>
+        </div>
+      `;
+      list.appendChild(card);
+    });
+  } catch (err) {
+    toast(`加载平台大盘失败：${err.message}`, "error");
+  }
+}
+
+async function adminCreateTeacher() {
+  const name = document.getElementById("adm-new-t-name").value.trim();
+  const phone = document.getElementById("adm-new-t-phone").value.trim();
+  const password = document.getElementById("adm-new-t-pwd").value.trim() || "teacher123";
+  const brand_title = document.getElementById("adm-new-t-brand").value.trim();
+  if (!name || !phone) return toast("请填写老师姓名和登录手机号", "error");
+  try {
+    const t = await api("/api/admin/teachers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, phone, password, brand_title }),
+    });
+    document.getElementById("adm-new-t-name").value = "";
+    document.getElementById("adm-new-t-phone").value = "";
+    document.getElementById("adm-new-t-brand").value = "";
+    toast(`已开通合作老师「${t.name}」（登录手机：${t.phone}）`, "success");
+    loadAdminOverview();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function adminToggleTeacher(teacherId, nextActive) {
+  try {
+    await api(`/api/admin/teachers/${teacherId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_active: nextActive }),
+    });
+    toast(nextActive ? "已启用老师账号" : "已停用老师账号", "info");
+    loadAdminOverview();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function adminResetTeacherPwd(teacherId, teacherName) {
+  const newPwd = window.prompt(`为老师「${teacherName}」设置新密码（至少 6 位）：`, "teacher123");
+  if (!newPwd || newPwd.trim().length < 6) return;
+  try {
+    await api(`/api/admin/teachers/${teacherId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: newPwd.trim() }),
+    });
+    toast(`已重置老师「${teacherName}」密码！`, "success");
   } catch (err) {
     toast(err.message, "error");
   }
@@ -1597,4 +1971,4 @@ async function testSettingsConnection() {
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => bootstrap(false));
+window.addEventListener("DOMContentLoaded", initApp);

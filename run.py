@@ -5,6 +5,8 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
+import threading
+import webbrowser
 
 import uvicorn
 
@@ -106,7 +108,11 @@ if __name__ == "__main__":
     print("  数智伴学 v2.0 · 初中数学 AI 伴学智能体 已启动")
     if port != requested_port:
         print(f"  提示：端口 {requested_port} 已被占用，已自动切换至端口 {port}")
-    print(f"  电脑访问：http://127.0.0.1:{port}")
+    local_url = f"http://127.0.0.1:{port}"
+    print(f"  电脑访问（推荐）：{local_url}")
     print(f"  手机同局域网拍照访问：http://{lan_ip}:{port}")
+    print("  提示：Windows 下请访问上方 127.0.0.1 地址，不要点下方 0.0.0.0！")
     print("=" * 60)
+    if os.getenv("AUTO_OPEN_BROWSER", "1") != "0":
+        threading.Timer(1.2, lambda: webbrowser.open(local_url)).start()
     uvicorn.run("backend.main:app", host=host, port=port, reload=False)

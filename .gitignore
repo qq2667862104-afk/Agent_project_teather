@@ -8,6 +8,7 @@ __pycache__/
 # 敏感密钥配置（严禁提交到 GitHub！）
 .env
 data/runtime_config.json
+data/.auth_secret
 
 # 本地运行数据、错题数据库、上传照片与日志
 data/math_tutor.db

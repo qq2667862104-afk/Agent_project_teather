@@ -10,33 +10,100 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- 顶部导航栏 -->
-  <header class="topbar">
+  <!-- ==================== 多角色登录页（未登录时显示） ==================== -->
+  <section id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo" style="width:48px;height:48px;font-size:26px;">∑</div>
+        <div>
+          <h1 style="font-size:20px;margin:0;">数智伴学 <span class="ver-badge">v2.1</span></h1>
+          <p class="muted-sm" style="margin:2px 0 0;">私教方法论数字化 · 多角色权限隔离伴学系统</p>
+        </div>
+      </div>
+
+      <div class="role-tabs" id="login-role-tabs">
+        <button type="button" class="role-tab active" data-role="student" onclick="selectLoginRole('student')">🎒 学生登录</button>
+        <button type="button" class="role-tab" data-role="teacher" onclick="selectLoginRole('teacher')">👩‍🏫 老师登录</button>
+        <button type="button" class="role-tab" data-role="admin" onclick="selectLoginRole('admin')">🛡️ 管理员端</button>
+      </div>
+
+      <form onsubmit="handleLoginSubmit(event)">
+        <div class="form-group">
+          <label class="label-sm" id="login-account-label">学生手机号</label>
+          <input id="login-account" class="input full-width" autocomplete="username" placeholder="请输入 11 位手机号" required />
+        </div>
+        <div class="form-group">
+          <label class="label-sm">登录密码</label>
+          <input id="login-password" type="password" class="input full-width" autocomplete="current-password" placeholder="请输入密码" required />
+        </div>
+        <div id="login-error" class="variant-feedback err hidden" style="margin-bottom:10px;"></div>
+        <button type="submit" class="btn btn-primary btn-lg full-width" id="btn-login-submit">立即登录</button>
+      </form>
+
+      <div class="auth-tips">
+        <div class="muted-sm" style="margin-bottom:6px;">💡 <strong>家长端无需注册登录</strong>：直接点开老师发给您的专属周报链接（<code>/p/xxx</code>）即可查看周报与打印本周 A4 巩固卷。</div>
+        <details>
+          <summary>首次本地体验 · 点击一键填入默认测试账号</summary>
+          <div class="demo-creds">
+            <button type="button" class="btn btn-outline btn-sm" onclick="fillDemoCreds('student','13800000001','student123')">🎒 示例学生（13800000001 / student123）</button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="fillDemoCreds('teacher','13900000001','teacher123')">👩‍🏫 示例老师（13900000001 / teacher123）</button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="fillDemoCreds('admin','admin','admin123')">🛡️ 平台管理员（admin / admin123）</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 家长免登专属顶部栏（仅 /p/{token} 显示） ==================== -->
+  <header id="parent-portal-bar" class="topbar hidden">
     <div class="topbar-inner">
-      <div class="brand" onclick="switchTab('study')">
+      <div class="brand">
         <div class="brand-logo">∑</div>
         <div>
-          <div class="brand-title">数智伴学 <span class="ver-badge">v2.0</span></div>
+          <div class="brand-title" id="pp-brand-title">家长可视化伴学周报</div>
+          <div class="brand-sub" id="pp-student-sub">免登专属访问 · 仅展示您孩子的学习数据</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn btn-primary btn-sm" onclick="openWeeklyPaperPrint()">🖨️ 打印 A4 巩固卷</button>
+        <button class="btn btn-emerald btn-sm" onclick="downloadWeeklyPaperPdf()">⬇️ 下载 PDF</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== 登录后主工作台 ==================== -->
+  <div id="app-shell" class="hidden">
+  <!-- 顶部导航栏 -->
+  <header class="topbar" id="main-topbar">
+    <div class="topbar-inner">
+      <div class="brand" onclick="switchToDefaultRoleTab()">
+        <div class="brand-logo">∑</div>
+        <div>
+          <div class="brand-title">数智伴学 <span class="ver-badge" id="topbar-role-badge">v2.1</span></div>
           <div class="brand-sub" id="topbar-brand-sub">私教方法论数字化 · 家长可视化伴学</div>
         </div>
       </div>
 
-      <nav class="nav-tabs">
-        <button class="nav-tab active" data-tab="study" onclick="switchTab('study')">📸 学生伴学</button>
-        <button class="nav-tab" data-tab="review" onclick="switchTab('review')">
+      <nav class="nav-tabs" id="main-nav-tabs">
+        <button class="nav-tab hidden" data-tab="admin" data-roles="admin" onclick="switchTab('admin')">🛡️ 平台总控</button>
+        <button class="nav-tab hidden" data-tab="teacher" data-roles="teacher,admin" onclick="switchTab('teacher')">👩‍🏫 老师备课看板</button>
+        <button class="nav-tab hidden" data-tab="study" data-roles="student,teacher,admin" onclick="switchTab('study')">📸 学生伴学</button>
+        <button class="nav-tab hidden" data-tab="review" data-roles="student,teacher,admin" onclick="switchTab('review')">
           📚 错题与复习 <span class="badge-pill danger hidden" id="nav-due-count">0</span>
         </button>
-        <button class="nav-tab" data-tab="parent" onclick="switchTab('parent')">👨‍👩‍👧 家长周报 &amp; 巩固卷</button>
-        <button class="nav-tab" data-tab="teacher" onclick="switchTab('teacher')">👩‍🏫 老师备课看板</button>
+        <button class="nav-tab hidden" data-tab="parent" data-roles="teacher,admin" onclick="switchTab('parent')">👨‍👩‍👧 家长周报 &amp; 巩固卷</button>
       </nav>
 
       <div class="topbar-actions">
-        <select id="student-switcher" class="select select-compact" onchange="onSwitchStudent()" title="切换当前学生席位"></select>
-        <button class="mode-chip" id="mode-chip" onclick="openSettingsModal()">
+        <select id="student-switcher" class="select select-compact hidden" onchange="onSwitchStudent()" title="切换当前学生席位"></select>
+        <button class="mode-chip hidden" id="mode-chip" onclick="openSettingsModal()">
           <span class="dot"></span>
           <span id="mode-chip-text">加载中...</span>
         </button>
-        <button class="btn btn-outline btn-sm" onclick="openSettingsModal()">⚙️ 设置</button>
+        <button class="btn btn-outline btn-sm hidden" id="btn-admin-settings" onclick="openSettingsModal()">⚙️ 模型设置</button>
+        <span class="user-pill" id="topbar-user-name">未登录</span>
+        <button class="btn btn-ghost btn-sm" onclick="openChangePasswordModal()">🔑 改密</button>
+        <button class="btn btn-ghost btn-sm" onclick="handleLogout()">退出</button>
       </div>
     </div>
   </header>
@@ -49,7 +116,7 @@
         <span id="due-banner-msg">有到期错题需要复习！</span>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
-        <button class="btn btn-outline btn-sm" onclick="switchTab('parent')">📄 导出周末巩固卷</button>
+        <button class="btn btn-outline btn-sm hidden" id="due-banner-paper-btn" onclick="switchTab('parent')">📄 导出周末巩固卷</button>
         <button class="btn btn-amber btn-sm" onclick="switchTab('review')">立即去复习 →</button>
       </div>
     </div>
@@ -303,8 +370,9 @@
 
           <div class="summary-actions">
             <button class="btn btn-primary" onclick="resetToNewProblem()">📸 继续学下一道题</button>
-            <button class="btn btn-amber" onclick="quickAdvanceTwoDays()">⏱️ 快进 +2 天，体验到期复习</button>
-            <button class="btn btn-outline" onclick="switchTab('parent')">📄 查看家长周报 &amp; 导出周末卷</button>
+            <button class="btn btn-outline" onclick="switchTab('review')">📚 去我的错题本查看</button>
+            <button class="btn btn-amber hidden" id="btn-summary-timetravel" onclick="quickAdvanceTwoDays()">⏱️ 快进 +2 天（管理员调试）</button>
+            <button class="btn btn-outline hidden" id="btn-summary-parent" onclick="switchTab('parent')">📄 查看家长周报 &amp; 导出周末卷</button>
           </div>
         </div>
       </div>
@@ -328,8 +396,8 @@
             <span id="review-offset-badge" class="badge-pill hidden" style="margin-left:6px;"></span>
           </p>
         </div>
-        <div class="time-machine">
-          <span class="muted-sm">🧪 时光机验证：</span>
+        <div class="time-machine hidden" id="review-time-machine">
+          <span class="muted-sm">🧪 管理员时光机：</span>
           <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(2, false)">+2 天</button>
           <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(7, false)">+7 天</button>
           <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(21, false)">+21 天</button>
@@ -426,8 +494,8 @@
       </div>
 
       <div class="grid-two">
-        <!-- 到期复习主动提醒 -->
-        <div class="card">
+        <!-- 到期复习主动提醒（老师/管理员操作区，家长免登页隐藏） -->
+        <div class="card" id="parent-wechat-card">
           <h3 class="sub-title">📣 家长微信周报 &amp; 到期复习提醒</h3>
           <p class="card-desc">无需等孩子自觉打开软件，一键复制发给家长，或直连企业微信/钉钉 Webhook 自动推送。</p>
           <textarea id="parent-wechat-text" class="textarea" rows="6" readonly></textarea>
@@ -466,9 +534,9 @@
           </div>
         </div>
 
-        <!-- 新增学生席位（按席位管理防薅羊毛） -->
+        <!-- 新增学生席位（手机号+密码登录 + 独立错题库 + 额度风控） -->
         <div class="card">
-          <h3 class="sub-title">🎫 新增学生席位（独立错题库 + 月度额度风控）</h3>
+          <h3 class="sub-title">🎫 开通学生席位（学生用手机号 + 密码登录）</h3>
           <div class="grid-two">
             <div class="form-group">
               <label class="label-sm">学生姓名</label>
@@ -485,7 +553,17 @@
           </div>
           <div class="grid-two">
             <div class="form-group">
-              <label class="label-sm">月度题量上限（锁死成本）</label>
+              <label class="label-sm">学生登录手机号（必填）</label>
+              <input id="new-stu-phone" class="input full-width" placeholder="例如：13800000002" />
+            </div>
+            <div class="form-group">
+              <label class="label-sm">初始登录密码</label>
+              <input id="new-stu-password" class="input full-width" value="student123" placeholder="不少于6位" />
+            </div>
+          </div>
+          <div class="grid-two">
+            <div class="form-group">
+              <label class="label-sm">月度题量上限（防共享）</label>
               <input id="new-stu-quota" type="number" class="input full-width" value="150" min="10" max="1000" />
             </div>
             <div class="form-group">
@@ -494,11 +572,11 @@
             </div>
           </div>
           <div class="form-group">
-            <label class="label-sm">家长微信/推送 Webhook（选填）</label>
+            <label class="label-sm">家长微信推送 Webhook（选填）</label>
             <input id="new-stu-webhook" class="input full-width" placeholder="企业微信/钉钉机器人 Webhook URL（选填）" />
           </div>
           <div class="form-footer">
-            <button class="btn btn-emerald" onclick="createStudentSeat()">＋ 开通学生席位</button>
+            <button class="btn btn-emerald" onclick="createStudentSeat()">＋ 开通学生席位并生成家长专属链接</button>
           </div>
         </div>
       </div>
@@ -508,14 +586,95 @@
         <div class="stage-header">
           <div>
             <span class="stage-tag tag-purple">3 分钟课前备课看板</span>
-            <h2 class="card-title">按学生查看本周卡壳 Top 3 知识点、最顽固 3 道错题与成本用量</h2>
+            <h2 class="card-title">按学生查看本周卡壳 Top 3 知识点、最顽固 3 道错题与家长专属链接</h2>
           </div>
-          <div class="quota-pill" id="teacher-total-cost">本月预估总 API 成本：¥0.00</div>
+          <div class="quota-pill hidden" id="teacher-total-cost">本月预估总 API 成本：¥0.00</div>
         </div>
         <div id="teacher-students-board" class="prep-board"></div>
       </div>
     </section>
+
+    <!-- ==================== TAB 5: 平台管理员总控端（仅设计者/超级管理员可见） ==================== -->
+    <section id="tab-admin" class="tab-panel">
+      <div class="stats-row four-cols">
+        <div class="stat-card"><div class="stat-label">入驻老师账号</div><div class="stat-value" id="adm-stat-teachers">0</div></div>
+        <div class="stat-card"><div class="stat-label">全平台学生席位</div><div class="stat-value" id="adm-stat-students">0</div></div>
+        <div class="stat-card stat-emerald"><div class="stat-label">本月全平台伴学题数</div><div class="stat-value" id="adm-stat-sessions">0</div></div>
+        <div class="stat-card stat-amber"><div class="stat-label">本月全平台预估 API 成本</div><div class="stat-value" id="adm-stat-cost">¥0.00</div></div>
+      </div>
+
+      <div class="grid-two" style="margin-bottom:18px;">
+        <div class="card">
+          <h3 class="sub-title">⚙️ 平台模型路由与风控配置</h3>
+          <p class="card-desc">仅平台管理员可查看与修改三插槽模型（PRE_CHECK / BLUEPRINT / TUTOR）API Key、输出封顶与时光机调试。</p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+            <button class="btn btn-primary" onclick="openSettingsModal()">⚙️ 打开三插槽模型设置</button>
+            <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(2, false)">⏱️ 时光机 +2天</button>
+            <button class="btn btn-amber btn-sm" onclick="simulateTimeTravel(7, false)">+7天</button>
+            <button class="btn btn-outline btn-sm" onclick="simulateTimeTravel(0, true)">重置今天</button>
+          </div>
+          <div class="muted-sm" id="adm-date-info" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="card">
+          <h3 class="sub-title">👩‍🏫 开通合作老师账号（B2B2C 渠道扩展）</h3>
+          <div class="grid-two">
+            <div class="form-group">
+              <label class="label-sm">老师姓名</label>
+              <input id="adm-new-t-name" class="input full-width" placeholder="例如：李老师" />
+            </div>
+            <div class="form-group">
+              <label class="label-sm">登录手机号</label>
+              <input id="adm-new-t-phone" class="input full-width" placeholder="例如：13900000002" />
+            </div>
+          </div>
+          <div class="grid-two">
+            <div class="form-group">
+              <label class="label-sm">初始密码</label>
+              <input id="adm-new-t-pwd" class="input full-width" value="teacher123" />
+            </div>
+            <div class="form-group">
+              <label class="label-sm">默认贴牌抬头（选填）</label>
+              <input id="adm-new-t-brand" class="input full-width" placeholder="例如：李老师专属 · 初中数学突破卷" />
+            </div>
+          </div>
+          <div class="form-footer">
+            <button class="btn btn-emerald" onclick="adminCreateTeacher()">＋ 开通老师账号</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="sub-title">📊 全平台老师与 API 成本大盘</h3>
+        <div id="adm-teachers-list" class="prep-board"></div>
+      </div>
+    </section>
   </main>
+  </div>
+
+  <!-- ==================== 修改个人密码弹窗 ==================== -->
+  <div id="password-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🔑 修改登录密码</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeChangePasswordModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label class="label-sm">原密码</label>
+          <input id="pwd-old" type="password" class="input full-width" placeholder="请输入当前密码" />
+        </div>
+        <div class="form-group">
+          <label class="label-sm">新密码（至少 6 位）</label>
+          <input id="pwd-new" type="password" class="input full-width" placeholder="请输入新密码" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="closeChangePasswordModal()">取消</button>
+        <button class="btn btn-primary" onclick="submitChangePassword()">确认修改</button>
+      </div>
+    </div>
+  </div>
 
   <!-- ==================== 三插槽模型与风控设置弹窗 ==================== -->
   <div id="settings-modal" class="modal-backdrop hidden">

@@ -182,7 +182,13 @@ def render_weekly_paper_html(
         </section>
         """
 
-    online_url = f"{base_prefix}/?tab=parent&student={student_id}" if base_prefix else f"/?tab=parent&student={student_id}"
+    parent_token = student.get("parent_token") or ""
+    if parent_token:
+        online_url = f"{base_prefix}/p/{parent_token}" if base_prefix else f"/p/{parent_token}"
+        pdf_href = f"/api/public/parent/{parent_token}/paper/pdf"
+    else:
+        online_url = f"{base_prefix}/?tab=parent&student={student_id}" if base_prefix else f"/?tab=parent&student={student_id}"
+        pdf_href = f"/api/papers/{student_id}/weekly/pdf"
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -278,7 +284,7 @@ def render_weekly_paper_html(
     <div>📄 <strong>{_esc(brand_title)}</strong>（{_esc(student['name'])} · 共 {len(questions)} 题 · A4 排版就绪）</div>
     <div style="display:flex; gap:8px;">
       <button class="sec" onclick="toggleAnswers()">显示/隐藏末页解析</button>
-      <a href="/api/papers/{_esc(student_id)}/weekly/pdf" target="_blank">⬇️ 直接下载 PDF</a>
+      <a href="{_esc(pdf_href)}" target="_blank">⬇️ 直接下载 PDF</a>
       <button onclick="window.print()">🖨️ 打印 / 另存为 A4 PDF</button>
     </div>
   </div>

@@ -15,6 +15,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from backend import auth
 from backend import database as db
 from backend.config import config
 from backend.llm_client import llm_client, usage_context
@@ -376,8 +377,8 @@ def get_parent_weekly_report(student_id: str, days: int = 7) -> Dict[str, Any]:
     )
 
     return {
-        "teacher": teacher,
-        "student": student,
+        "teacher": auth.sanitize_user_record(teacher),
+        "student": auth.sanitize_user_record(student),
         "period_days": days,
         "effective_date": now.strftime("%Y-%m-%d"),
         "conquered_this_week": len(week_q),
@@ -464,7 +465,7 @@ def get_teacher_prep_board(teacher_id: str = "") -> Dict[str, Any]:
 
         cards.append(
             {
-                "student": s,
+                "student": auth.sanitize_user_record(s),
                 "weekly_count": len(week_q),
                 "total_mistakes": len(all_q),
                 "due_count": len(due_q),
@@ -481,9 +482,56 @@ def get_teacher_prep_board(teacher_id: str = "") -> Dict[str, Any]:
         )
 
     return {
-        "teacher": teacher,
+        "teacher": auth.sanitize_user_record(teacher),
         "effective_date": now.strftime("%Y-%m-%d"),
         "student_count": len(students),
         "total_estimated_cost_rmb": round(total_cost_rmb, 2),
         "students": cards,
+    }
+
+
+def get_admin_platform_overview() -> Dict[str, Any]:
+    """设计者/超级管理员全平台大盘：所有老师账号、学生席位、月度用量与 API 成本汇总。"""
+    teachers = db.list_teachers()
+    all_students = db.list_students()
+    now = get_effective_now()
+
+    teacher_rows: List[Dict[str, Any]] = []
+    platform_cost = 0.0
+    platform_month_sessions = 0
+    platform_mistakes = 0
+
+    for t in teachers:
+        t_students = [s for s in all_students if s.get("teacher_id") == t["id"]]
+        t_cost = 0.0
+        t_sessions = 0
+        t_mistakes = 0
+        for s in t_students:
+            t_sessions += db.count_sessions_this_month(s["id"])
+            t_mistakes += len(db.list_error_questions(s["id"]))
+            t_cost += _estimate_cost_rmb(db.usage_summary(s["id"]))
+        platform_cost += t_cost
+        platform_month_sessions += t_sessions
+        platform_mistakes += t_mistakes
+        teacher_rows.append(
+            {
+                "teacher": auth.sanitize_user_record(t),
+                "student_count": len(t_students),
+                "active_students": sum(1 for s in t_students if s.get("is_active", True)),
+                "monthly_sessions": t_sessions,
+                "total_mistakes": t_mistakes,
+                "estimated_cost_rmb": round(t_cost, 2),
+            }
+        )
+
+    return {
+        "effective_date": now.strftime("%Y-%m-%d"),
+        "simulated_day_offset": config.simulated_day_offset,
+        "teacher_count": len(teachers),
+        "student_count": len(all_students),
+        "monthly_sessions": platform_month_sessions,
+        "total_mistakes": platform_mistakes,
+        "platform_estimated_cost_rmb": round(platform_cost, 2),
+        "teachers": teacher_rows,
+        "students": [auth.sanitize_user_record(s) for s in all_students],
     }
