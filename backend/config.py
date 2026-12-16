@@ -151,13 +151,25 @@ class AppConfig:
         self.single_problem_minutes: int = int(os.getenv("SINGLE_PROBLEM_MINUTES", "5"))
         self.default_monthly_quota: int = int(os.getenv("DEFAULT_MONTHLY_QUOTA", "150"))
         self.notify_webhook_url: str = os.getenv("NOTIFY_WEBHOOK_URL", "").strip()
+        self._runtime_mtime: float = 0.0
         self._load_runtime_override()
 
-    # ---------- 持久化 ----------
+    # ---------- 持久化 & 热重载 ----------
+    def _maybe_reload(self) -> None:
+        if not RUNTIME_CONFIG_PATH.exists():
+            return
+        try:
+            mtime = RUNTIME_CONFIG_PATH.stat().st_mtime
+        except OSError:
+            return
+        if mtime > self._runtime_mtime:
+            self._load_runtime_override()
+
     def _load_runtime_override(self) -> None:
         if not RUNTIME_CONFIG_PATH.exists():
             return
         try:
+            self._runtime_mtime = RUNTIME_CONFIG_PATH.stat().st_mtime
             data = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
         except Exception:
             return
@@ -175,7 +187,7 @@ class AppConfig:
                 cfg.base_url = s.get("base_url") or cfg.base_url
                 cfg.model = s.get("model") or cfg.model
                 if s.get("api_key") is not None:
-                    cfg.api_key = s.get("api_key") or cfg.api_key
+                    cfg.api_key = str(s.get("api_key") or "").strip()
                 cfg.max_tokens = int(s.get("max_tokens") or cfg.max_tokens)
         elif data.get("text_api_key") or data.get("text_model"):
             # 兼容 v1 的 text_* / vision_* 配置：文本 -> TUTOR，视觉 -> PRE_CHECK + BLUEPRINT
@@ -193,8 +205,13 @@ class AppConfig:
         payload: Dict[str, Any] = {field: getattr(self, field) for field in _PERSIST_FIELDS}
         payload["slots"] = {slot: cfg.to_dict() for slot, cfg in self.slots.items()}
         RUNTIME_CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            self._runtime_mtime = RUNTIME_CONFIG_PATH.stat().st_mtime
+        except OSError:
+            pass
 
     def save_runtime_override(self, updates: Dict[str, Any]) -> None:
+        self._maybe_reload()
         for field in _PERSIST_FIELDS:
             if field in updates and updates[field] is not None:
                 val = updates[field]
@@ -226,14 +243,17 @@ class AppConfig:
 
     # ---------- 派生属性 ----------
     def slot(self, name: str) -> SlotConfig:
+        self._maybe_reload()
         return self.slots[name]
 
     @property
     def is_demo_mode(self) -> bool:
         """三个插槽都没有 Key 时，自动启用内置教研剧本演示模式。"""
+        self._maybe_reload()
         return not any(cfg.api_key for cfg in self.slots.values())
 
     def missing_slots(self) -> list[str]:
+        self._maybe_reload()
         return [slot for slot, cfg in self.slots.items() if not cfg.api_key]
 
     @property
@@ -245,6 +265,7 @@ class AppConfig:
         return int(REVIEW_STRATEGIES.get(self.review_strategy, REVIEW_STRATEGIES["srs_2_7_21"])["reset_days"])
 
     def to_public_dict(self) -> Dict[str, Any]:
+        self._maybe_reload()
         return {
             "version": APP_VERSION,
             "provider": self.provider,

@@ -133,3 +133,27 @@
 - 在 [backend/database.py](file:///b:/Agent_project/backend/database.py) 增加 `_ensure_auth_columns` 自动检测并 `ALTER TABLE` 补齐缺失列，且自动为已有默认老师/学生补齐默认登录账号（学生 `13800000001 / student123`、老师 `13900000001 / teacher123`、管理员 `admin / admin123`）和 `parent_token`，并已在真实旧库副本上实测升级通过。
 - 在 [backend/main.py](file:///b:/Agent_project/backend/main.py) 的 `/api/teacher/board` 中对非 `admin` 角色剔除 `estimated_cost_rmb`、`usage_breakdown` 与 `total_estimated_cost_rmb`，仅管理员大盘可见平台成本。
 - 新增全量多角色隔离自动化测试，覆盖未登录 `401`、越权访问 `403`、跨老师访问学生 `403`、跨学生访问会话 `403`、修改密码后重登以及家长免登 Token 越权校验，全部通过。
+
+---
+
+## 实验 6：修复运行中密钥误清空、配置热重载与学生端演示提示越权按钮
+
+- **时间**：2026-12-16 15:58
+- **对应提交**：配置热重载与防误触修复
+
+### 1. 这一次做了什么？
+排查并修复了「已配置 DeepSeek + 千问多模态密钥后，学生端拍照仍提示处于演示模式且出现“填入 API Key”按钮」的问题。
+
+### 2. 增添了什么功能？
+- **配置文件磁盘热重载**（[backend/config.py](file:///b:/Agent_project/backend/config.py)）：通过监听 `data/runtime_config.json` 的修改时间戳（`mtime`），外部或控制台修改配置后无需重启服务即可实时生效。
+- **防误清空二次确认**（[frontend/app.js](file:///b:/Agent_project/frontend/app.js)）：管理员端设置弹窗点击「切回免费演示模式」时增加二次确认弹窗，防止误点清空三插槽密钥。
+- **学生端提示文案合规隔离**（[frontend/app.js](file:///b:/Agent_project/frontend/app.js)）：非管理员角色遇到演示模式时不再展示无权点击的「⚙️ 填入 API Key」按钮，改为引导联系老师或平台管理员。
+
+### 3. 发现了什么问题？
+1. 管理员端「切回免费演示模式」缺少确认弹窗，15:48 误触将 `data/runtime_config.json` 中三插槽的 `api_key` 全部置空，导致全平台（包括所有学生端）回退到了演示模式。
+2. 此前 `AppConfig` 仅在启动时加载一次磁盘配置，外部写入密钥后若未重启进程，内存仍保留旧状态。
+3. 学生端在演示模式拍照页依然渲染了管理员专属的「⚙️ 填入 API Key」按钮。
+
+### 4. 怎么解决的？
+- 恢复了本地千问（`qwen3-vl-plus`）+ DeepSeek（`deepseek-chat`）三插槽密钥，并同步刷新运行中服务的内存配置。
+- 落地 `_maybe_reload()` 热重载机制、清空密钥二次确认弹窗及学生端按钮隐藏逻辑。

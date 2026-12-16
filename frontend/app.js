@@ -804,7 +804,11 @@ function renderConfirmStage(session, note, isDemoFallback) {
       noteEl.style.background = "#fffbeb";
       noteEl.style.borderColor = "#f59e0b";
       noteEl.style.color = "#92400e";
-      noteEl.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><span>${escapeHtml(note)}</span><button class="btn btn-amber btn-sm" onclick="openSettingsModal()">⚙️ 填入 API Key</button></div>`;
+      if (state.user?.role === "admin") {
+        noteEl.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><span>${escapeHtml(note)}</span><button class="btn btn-amber btn-sm" onclick="openSettingsModal()">⚙️ 填入 API Key</button></div>`;
+      } else {
+        noteEl.textContent = "⚠️ 平台当前处于免费演示模式，暂无法真实识别上传图片（已加载示例题供体验）。请联系老师或平台管理员在管理员端开启大模型服务。";
+      }
     } else {
       noteEl.style.background = "";
       noteEl.style.borderColor = "";
@@ -1935,6 +1939,7 @@ async function saveSettings(silent = false) {
 }
 
 async function clearApiKeysToDemo() {
+  if (!confirm("确定要清空所有已配置的大模型 API Key 并切回免费演示模式吗？")) return;
   try {
     state.config = await api("/api/settings", {
       method: "POST",
